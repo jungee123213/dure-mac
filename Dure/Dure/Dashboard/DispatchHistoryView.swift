@@ -4,6 +4,7 @@ import SwiftUI
 /// 취소는 `queued` 에만 — 전달된 것은 페인이 이미 일한다.
 struct DispatchHistoryView: View {
     @Bindable var store: DureStore
+    let workspaceID: String
     @State private var expanded: Set<String> = []
 
     var body: some View {
@@ -14,9 +15,9 @@ struct DispatchHistoryView: View {
                     Text("배분 · 보고").font(.caption).foregroundStyle(.secondary)
                 }
                 // 한 번만 읽는다 — 카드마다 relayHistory() 를 부르면 배분 수만큼 DB 를 읽는다.
-                let rows = store.dispatchHistory()
-                let grouped = DispatchPresentation.group(relays: store.relayHistory(), dispatchIDs: Set(rows.map(\.id)))
-                let answers = DispatchPresentation.group(answers: store.answerHistory(), dispatchIDs: Set(rows.map(\.id)))
+                let rows = store.dispatchHistory(workspaceID: workspaceID)
+                let grouped = DispatchPresentation.group(relays: store.relayHistory(workspaceID: workspaceID), dispatchIDs: Set(rows.map(\.id)))
+                let answers = DispatchPresentation.group(answers: store.answerHistory(workspaceID: workspaceID), dispatchIDs: Set(rows.map(\.id)))
                 let timeline = Self.timeline(rows, orphans: grouped.orphans, orphanAnswers: answers.orphans)
                 if timeline.isEmpty {
                     Text("아직 배분이 없습니다. 조율자에게 할 일을 말하면 여기에 쌓입니다.")
@@ -98,11 +99,11 @@ struct DispatchHistoryView: View {
                     .foregroundStyle(color(d.state))
                 Spacer(minLength: 0)
                 if d.state == .queued {
-                    Button("취소") { store.cancelDispatch(d.id) }.font(.caption).buttonStyle(.borderless)
+                    Button("취소") { store.cancelDispatch(d.id, workspaceID: workspaceID) }.font(.caption).buttonStyle(.borderless)
                 }
                 // 이슈 #24 — 에이전트가 complete 를 잊었을 때. 마지막 답을 결과로 조율자에게 올린다.
                 if d.state == .delivered || d.state == .waiting {
-                    Button("완료로 닫기") { store.closeDispatch(d.id) }.font(.caption).buttonStyle(.borderless)
+                    Button("완료로 닫기") { store.closeDispatch(d.id, workspaceID: workspaceID) }.font(.caption).buttonStyle(.borderless)
                 }
                 Button(expanded.contains(d.id) ? "접기" : "펼치기") {
                     if expanded.contains(d.id) { expanded.remove(d.id) } else { expanded.insert(d.id) }

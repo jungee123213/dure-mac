@@ -6,6 +6,8 @@ import SwiftUI
 /// 사이드바(240px)나 하단 서랍으로는 문서를 고칠 만한 폭이 안 나온다.
 struct DashboardView: View {
     @Bindable var store: DureStore
+    @Bindable var window: WorkspaceWindowModel
+    var workspaceID: String { window.workspaceID }
     /// 이슈 #35 — ③ 사용량 · 툴 에러 상위의 기간과 결과.
     @State private var period: UsageStats.Period = .week
     @State private var usage: UsageStats.Summary?
@@ -14,7 +16,7 @@ struct DashboardView: View {
     /// 이 값이 바뀌면 사용량을 다시 센다 — 기간 · 워크스페이스 · 감시자 데이터(수집이 끝날 때마다 오름).
     private struct UsageKey: Hashable {
         var period: UsageStats.Period
-        var workspace: String?
+        var workspace: String
         var data: Int
     }
 
@@ -24,7 +26,7 @@ struct DashboardView: View {
                 .frame(minWidth: 320)
             mapPane
                 .frame(minWidth: 260)
-            DispatchHistoryView(store: store)
+            DispatchHistoryView(store: store, workspaceID: workspaceID)
                 .frame(minWidth: 260)
         }
     }
@@ -38,28 +40,28 @@ struct DashboardView: View {
                 Text("context.md").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 // 최종 리뷰 F3 — 저장을 안 누른 채 두면 끌 때 사라지는 줄 모른다. 보이게 한다.
-                if store.contextIsDirty {
+                if window.contextIsDirty {
                     Text("● 저장 안 됨").font(.caption).foregroundStyle(.orange)
                 }
-                Button("저장") { store.saveContext() }
+                Button("저장") { window.save() }
                     .keyboardShortcut("s", modifiers: .command)
-                    .disabled(store.contextProblem != nil)
+                    .disabled(window.contextProblem != nil)
             }
-            if let problem = store.contextProblem { problemBanner(problem) }
+            if let problem = window.contextProblem { problemBanner(problem) }
             // 조율자의 판단이 이상하면 여기를 고쳐서 교정한다 (설계문서 4절).
-            TextEditor(text: $store.contextText)
+            TextEditor(text: $window.contextText)
                 .font(.system(.body, design: .monospaced))
                 .border(Color(nsColor: .separatorColor))
                 // F6 — 못 읽은 파일 위에 새 글을 쓰게 두면 그 글은 저장할 곳이 없다.
-                .disabled(store.contextProblem == .unreadable)
+                .disabled(window.contextProblem == .unreadable)
         }
         .padding(12)
         // F2 — 편집이 없으면 앱 밖에서 고친 글을 가져온다. 편집 중이면 손대지 않는다.
-        .onAppear { store.refreshContextIfUnedited() }
+        .onAppear { window.refreshIfUnedited() }
     }
 
     /// 저장을 막았을 때. **버퍼를 버리는 것은 사람이 [다시 불러오기] 를 누를 때뿐이다.**
-    private func problemBanner(_ problem: DureStore.ContextProblem) -> some View {
+    private func problemBanner(_ problem: WorkspaceWindowModel.ContextProblem) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
@@ -76,7 +78,7 @@ struct DashboardView: View {
             }
             .font(.callout)
             Spacer(minLength: 0)
-            Button("다시 불러오기") { store.reloadContext() }
+            Button("다시 불러오기") { window.reload() }
         }
         .padding(8)
         .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
@@ -106,28 +108,26 @@ struct DashboardView: View {
                         .foregroundStyle(store.codexLimit.isBlocked ? Color.orange : Color.secondary)
                 }
                 // 조율자는 레포가 없어도 있다 — 지도 맨 위에 상태를 보인다.
-                if let ws = store.selectedWorkspaceID {
-                    let orch = PaneTarget.orchestrator(workspaceID: ws)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Label("조율자", systemImage: "person.3").font(.body).bold()
-                            StateChip(state: store.state(for: orch))
-                            Spacer(minLength: 0)
-                            if store.hasStarted(orch) {
-                                Text("열림").font(.caption2).foregroundStyle(.green)
-                            }
+                let orch = PaneTarget.orchestrator(workspaceID: workspaceID)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Label("조율자", systemImage: "person.3").font(.body).bold()
+                        StateChip(state: store.state(for: orch))
+                        Spacer(minLength: 0)
+                        if store.hasStarted(orch) {
+                            Text("열림").font(.caption2).foregroundStyle(.green)
                         }
-                        usageLine(usage?.orchestrator)
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    usageLine(usage?.orchestrator)
                 }
-                if store.visibleRepos.isEmpty {
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                if store.repos(in: workspaceID).isEmpty {
                     Text("등록된 레포가 없습니다.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(store.visibleRepos) { repo in
+                ForEach(store.repos(in: workspaceID)) { repo in
                     repoCard(repo)
                 }
                 toolErrors
@@ -135,8 +135,8 @@ struct DashboardView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
         }
-        .task(id: UsageKey(period: period, workspace: store.selectedWorkspaceID, data: store.observer?.dataVersion ?? 0)) {
-            if let fresh = await latestUsage.run({ await store.usageSummary(period: period) }) { usage = fresh }
+        .task(id: UsageKey(period: period, workspace: workspaceID, data: store.observer?.dataVersion ?? 0)) {
+            if let fresh = await latestUsage.run({ await store.usageSummary(workspaceID: workspaceID, period: period) }) { usage = fresh }
         }
     }
 

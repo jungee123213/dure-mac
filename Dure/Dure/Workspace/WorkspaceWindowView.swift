@@ -1,21 +1,31 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct ContentView: View {
-    let observer: ObserverStore
-    @State private var store = DureStore()
-    /// Step 4 — 훅이 떨어뜨린 이벤트를 소비해 매핑 테이블을 갱신한다.
-    @State private var ingestor = EventIngestor()
-    /// 설계문서 7절 — 터미널과 대시보드를 바꿔 쓴다. 둘을 동시에 보지 않는다.
-    @State private var showingDashboard = false
+/// 이슈 #67 — 워크스페이스 창에 넘기는 동작. 화면은 창 관리자(`WorkspaceWindows`)를 직접 모른다.
+struct WorkspaceWindowActions {
+    /// 그 워크스페이스 창을 열거나 앞으로 가져온다. 이 창은 그대로다.
+    var open: (String) -> Void
+    /// 이 창에 새 워크스페이스 이름 시트를 띄운다.
+    var newWorkspace: () -> Void
+    /// 이 창을 확인 없이 닫는다(삭제 뒤 — 실행 중인 페인이 없다).
+    var closeThis: () -> Void
+    /// 그 워크스페이스 창이 떠 있나. 관측되는 값을 읽으므로 다른 창이 열리고 닫히면 다시 그려진다.
+    var isOpen: (String) -> Bool
+}
+
+/// 이슈 #67 · D-52 — 워크스페이스 창 하나의 화면. 앱 스토어 하나(`store`)와 이 창의 상태(`window`)를 받는다.
+/// 숨은 층(D-27)은 없다 — 이 창의 워크스페이스 페인만 그린다. 창이 닫히면 창 관리자가 페인을 먼저 끝낸다.
+struct WorkspaceWindowView: View {
+    let store: DureStore
+    @Bindable var window: WorkspaceWindowModel
+    let actions: WorkspaceWindowActions
 
     /// 이슈 #12 — 워크스페이스 관리.
     @State private var workspaceSheet: WorkspaceSheet.Mode?
     @State private var pendingDelete: Workspace?
     @State private var deleteRefusal: String?
-    /// 이슈 #20 — 페인이 펼쳐져 있을 때의 높이. 접힌 동안 터미널을 이 높이로 고정해 둔다.
-    /// 높이 0 을 주면 SwiftTerm 이 PTY 를 1행으로 리사이즈해 claude 에 SIGWINCH 가 가고, 일하던 화면이 흐트러진다.
-    @State private var paneHeights: [String: CGFloat] = [:]
+    /// 이슈 #30 — iTerm 열기 · 닫기 실패. 스토어의 값은 앱에 하나라 **누른 창에만** 띄우려고 여기로 옮겨 받는다.
+    @State private var shellProblem: String?
 
     var body: some View {
         NavigationSplitView {
@@ -24,63 +34,78 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 modeToggle
                 ZStack {
+                    // 대시보드를 띄워도 터미널은 트리에 남긴다 — 빠지면 SwiftTerm 이 PTY 를 닫아 claude 가 끊긴다(D-27).
+                    // 대시보드가 불투명하게 덮고, 키 입력은 `isActive` 가 꺼지면서 TerminalPane 이 놓는다.
                     terminalStack
-                    if showingDashboard {
-                        DashboardView(store: store)
+                    if window.showingDashboard {
+                        DashboardView(store: store, window: window)
                             .background(Color(nsColor: .windowBackgroundColor))
                     }
                 }
             }
         }
-        .onAppear {
-            store.load()
-            // 이슈 #23 — 감시자.
-            store.observer = observer
-            observer.start()
-            // 단계 4 — 지난번 앱이 꺼질 때 전달 중이던 배분은 Stop 을 영영 못 본다. 실패로 닫고 조율자에게 알린다.
-            // (유닛 테스트 호스트에서는 이 뷰가 아예 뜨지 않는다 — 이슈 #29, `DureMain`.)
-            store.dispatcher.recoverOnLaunch()
-            // 이슈 #56 — 지난 실행이 정리 없이 끝나며(Xcode 재실행 · 강제 종료 · 크래시) 남긴 Codex 서버를 끈다.
-            // 블로킹(최대 3초)이라 메인 밖에서. 떠 있는 서버는 부모가 감시 셸이라 고르지 않으므로 페인 시작과 겹쳐도 된다.
-            Task.detached(priority: .utility) { CodexOrphanReaper.reapAtLaunch() }
-            if store.workspaces.isEmpty {
-                store.addWorkspace(name: "기본 워크스페이스")
+        // `+` · ⌘N 은 사이드바가 접혀 있어도 눌린다 — 시트 · 확인창은 늘 있는 분할 뷰 루트에 둔다(사이드바 List 에 달면 접힌 동안 뜨지 않는다).
+        // `+` · ⌘N 이 창 상태에 남긴 요청을 시트로 바꾼다.
+        .onChange(of: window.newWorkspaceRequested, initial: true) { _, requested in
+            guard requested else { return }
+            window.newWorkspaceRequested = false
+            workspaceSheet = .create
+        }
+        .sheet(item: $workspaceSheet) { mode in
+            WorkspaceSheet(mode: mode) { name, kind in
+                switch mode {
+                case .create:
+                    // 만들면 새 창으로 연다(스토어는 선택을 모른다). 시트가 내려간 다음 차례에 — 시트가 붙은 채 다른 창을 키로 만들지 않는다.
+                    if let made = store.addWorkspace(name: name, defaultAgentKind: kind) {
+                        let open = actions.open
+                        DispatchQueue.main.async { open(made.id) }
+                    }
+                case .rename(let w): store.renameWorkspace(w.id, to: name)
+                }
             }
-            // 터미널을 띄우기 전에 시작한다. 밀린 이벤트를 먼저 훑고 감시를 건다.
-            ingestor.start(store: store)
-            // 앱이 꺼져 있던 동안 붙은 트랜스크립트 분량을 따라잡는다 (커서가 있어 증분이다).
-            store.ingestTranscripts()
-            // F8 — 페인이 아직 안 떴어도 브랜치는 보여야 한다.
-            store.refreshAllGit()
-            // 조율자가 읽을 폴더와 문서를 **모든 워크스페이스**에 준비한다 (설계문서 4절, #16).
-            store.prepareAllWorkspaceFolders()
-            store.openWorkspaceFolder()
-            // 훅이 놓치는 "사람이 앱 밖에서 한 커밋" 을 메운다 (D-13).
-            store.startGitPolling()
         }
-        // 최종 리뷰 F3 — 저장을 안 누르고 끄면 context.md 편집이 사라진다.
-        // 같은 충돌 검사(F2)를 거치고, 저장할 수 없으면 옆 파일로 남긴다.
-        .onReceive(NotificationCenter.default.publisher(
-            for: NSApplication.willTerminateNotification)) { _ in
-            store.saveContextBeforeLeaving()
-            // Codex 페인의 전용 서버는 두레가 띄운 `Process` 라 PTY 와 함께 닫히지 않는다.
-            store.stopAllCodexServers()
+        .confirmationDialog("워크스페이스를 삭제할까요?",
+                            isPresented: Binding(get: { pendingDelete != nil },
+                                                 set: { if !$0 { pendingDelete = nil } }),
+                            titleVisibility: .visible,
+                            presenting: pendingDelete) { w in
+            Button("삭제", role: .destructive) { performDelete(w) }
+            Button("취소", role: .cancel) {}
+        } message: { w in
+            Text(deleteMessage(for: w))
         }
-        // 이슈 #30 — iTerm 에서 직접 닫은 창은 두레로 돌아올 때 `열기` 로 되돌린다. 폴링하지 않는다.
-        .onReceive(NotificationCenter.default.publisher(
-            for: NSApplication.didBecomeActiveNotification)) { _ in
-            store.shells.refresh()
-        }
-        .alert("터미널을 열 수 없습니다",
-               isPresented: Binding(get: { store.shells.problem != nil },
-                                    set: { if !$0 { store.shells.problem = nil } })) {
+        .alert("삭제할 수 없습니다",
+               isPresented: Binding(get: { deleteRefusal != nil },
+                                    set: { if !$0 { deleteRefusal = nil } })) {
             Button("확인", role: .cancel) {}
         } message: {
-            Text(store.shells.problem ?? "")
+            Text(deleteRefusal ?? "")
         }
-        // 창만 닫아도 이 뷰와 store 가 사라진다 (앱은 계속 뜬다).
-        .onDisappear { store.saveContextBeforeLeaving() }
+        .alert("터미널을 열 수 없습니다",
+               isPresented: Binding(get: { shellProblem != nil },
+                                    set: { if !$0 { shellProblem = nil } })) {
+            Button("확인", role: .cancel) {}
+        } message: {
+            Text(shellProblem ?? "")
+        }
     }
+
+    // MARK: - 이 창의 워크스페이스에서 파생하는 값
+
+    private var workspaceID: String { window.workspaceID }
+
+    private var showingDashboard: Bool { window.showingDashboard }
+
+    private var currentWorkspace: Workspace? { store.workspace(workspaceID) }
+
+    private var visibleRepos: [Repo] { store.repos(in: workspaceID) }
+
+    private var allReposCollapsed: Bool { store.allReposCollapsed(workspaceID: workspaceID) }
+
+    private var hasUnstartedPanes: Bool { store.hasUnstartedPanes(workspaceID: workspaceID) }
+
+    /// "다른 워크스페이스 열기" 메뉴 — 이 창의 것은 뺀다.
+    private var otherWorkspaces: [Workspace] { store.workspaces.filter { $0.id != workspaceID } }
 
     // MARK: - 사이드바 (F1 워크스페이스)
 
@@ -88,25 +113,15 @@ struct ContentView: View {
         List {
             Section("워크스페이스") {
                 HStack(spacing: 4) {
-                    Picker("", selection: Binding(
-                        get: { store.selectedWorkspaceID ?? "" },
-                        set: { store.selectedWorkspaceID = $0.isEmpty ? nil : $0 }
-                    )) {
-                        ForEach(store.workspaces) { w in
-                            Text(WorkspaceSummary.label(name: w.name, store.summary(for: w.id)))
-                                .tag(w.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-
-                    Button { workspaceSheet = .create } label: { Image(systemName: "plus") }
-                        .buttonStyle(.borderless)
-                        .help("새 워크스페이스")
+                    Text(currentWorkspace?.name ?? "")
+                        .font(.body.bold())
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
 
                     Menu {
                         Button("이름 바꾸기…") {
-                            if let w = store.selectedWorkspace { workspaceSheet = .rename(w) }
+                            if let w = currentWorkspace { workspaceSheet = .rename(w) }
                         }
                         Button("Finder 에서 열기") { revealWorkspaceFolder() }
                         Divider()
@@ -121,8 +136,8 @@ struct ContentView: View {
                 }
 
                 Picker("기본 CLI", selection: Binding(
-                    get: { AgentKind(rawValue: store.selectedWorkspace?.defaultAgentKind ?? "claude") ?? .claude },
-                    set: { store.setDefaultAgentKind($0) }
+                    get: { AgentKind(rawValue: currentWorkspace?.defaultAgentKind ?? "claude") ?? .claude },
+                    set: { store.setDefaultAgentKind($0, workspaceID: workspaceID) }
                 )) {
                     ForEach(AgentKind.allCases, id: \.self) { kind in
                         Text(kind.rawValue).tag(kind)
@@ -132,15 +147,36 @@ struct ContentView: View {
                 .font(.caption)
                 // 바꾸면 이 워크스페이스에서 새로 시작하는 페인이 이 CLI 로 뜬다. 이번 실행에 이미 세션이 있는 페인은 그 CLI 그대로(`DureStore.start`).
                 .help("새로 시작하는 페인부터 적용합니다.")
+
+                // 이슈 #67 — 예전 워크스페이스 Picker. 고르면 그 창을 열거나 앞으로 가져오고, 이 창은 그대로다.
+                HStack(spacing: 4) {
+                    Menu("다른 워크스페이스 열기") {
+                        if otherWorkspaces.isEmpty {
+                            Text("다른 워크스페이스가 없습니다")
+                        }
+                        ForEach(otherWorkspaces) { w in
+                            // 이미 창이 떠 있는 것은 체크 표시. 눌러도 닫지 않고 앞으로 가져온다.
+                            Toggle(WorkspaceSummary.label(name: w.name, store.summary(for: w.id)),
+                                   isOn: Binding(get: { actions.isOpen(w.id) },
+                                                 set: { _ in actions.open(w.id) }))
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .font(.caption)
+
+                    Button { actions.newWorkspace() } label: { Image(systemName: "plus") }
+                        .buttonStyle(.borderless)
+                        .help("새 워크스페이스 — 새 창으로 엽니다")
+                }
             }
 
             Section("레포") {
-                if store.visibleRepos.isEmpty {
+                if visibleRepos.isEmpty {
                     Text("레포를 추가하면 그 아래로 터미널이 쌓입니다. 조율자는 레포 없이도 띄울 수 있습니다.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                ForEach(store.visibleRepos) { repo in
+                ForEach(visibleRepos) { repo in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(repo.displayName).font(.body)
@@ -167,31 +203,6 @@ struct ContentView: View {
         }
         .listStyle(.sidebar)
         .frame(minWidth: 240)
-        .sheet(item: $workspaceSheet) { mode in
-            WorkspaceSheet(mode: mode) { name, kind in
-                switch mode {
-                case .create: store.addWorkspace(name: name, defaultAgentKind: kind)
-                case .rename(let w): store.renameWorkspace(w.id, to: name)
-                }
-            }
-        }
-        .confirmationDialog("워크스페이스를 삭제할까요?",
-                            isPresented: Binding(get: { pendingDelete != nil },
-                                                 set: { if !$0 { pendingDelete = nil } }),
-                            titleVisibility: .visible,
-                            presenting: pendingDelete) { w in
-            Button("삭제", role: .destructive) { performDelete(w) }
-            Button("취소", role: .cancel) {}
-        } message: { w in
-            Text(deleteMessage(for: w))
-        }
-        .alert("삭제할 수 없습니다",
-               isPresented: Binding(get: { deleteRefusal != nil },
-                                    set: { if !$0 { deleteRefusal = nil } })) {
-            Button("확인", role: .cancel) {}
-        } message: {
-            Text(deleteRefusal ?? "")
-        }
     }
 
     // MARK: - 터미널 (F16, ADR-13 세로 스택 N-페인)
@@ -200,17 +211,8 @@ struct ContentView: View {
         VStack(spacing: 0) {
             // 조율자가 늘 있으므로 시작 바도 늘 보인다 (레포가 없어도 조율자는 띄운다).
             startBar
-            ZStack {
-                // D-27 — 시작한 페인이 있는 워크스페이스는 안 보여도 트리에 남긴다.
-                // 트리에서 빠지면 SwiftTerm 이 PTY 를 닫아 claude 가 끊긴다.
-                ForEach(store.paneLayers) { layer in
-                    paneStack(workspaceID: layer.workspaceID, isActive: layer.isActive)
-                        .opacity(layer.isActive ? 1 : 0)
-                        .allowsHitTesting(layer.isActive)
-                        .accessibilityHidden(!layer.isActive)
-                        .zIndex(layer.isActive ? 1 : 0)
-                }
-            }
+            // 대시보드가 덮고 있으면 키 입력을 놓는다(지금까지의 보이는 층과 같다).
+            paneStack(workspaceID: workspaceID, isActive: !showingDashboard)
         }
         .frame(minWidth: 720, minHeight: 480)
     }
@@ -235,9 +237,9 @@ struct ContentView: View {
                             // 펼쳐진 동안의 높이를 기억한다. 접힌 동안 아래 `frame(height:)` 가 이 값으로 터미널을
                             // 고정하므로 SwiftTerm 은 리사이즈를 보지 않는다(PTY 행 수 그대로, SIGWINCH 없음).
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-                                if !collapsed, h > 0 { paneHeights[target.key] = h }
+                                if !collapsed, h > 0 { window.paneHeights[target.key] = h }
                             }
-                            .frame(height: collapsed ? (paneHeights[target.key] ?? 240) : nil)
+                            .frame(height: collapsed ? (window.paneHeights[target.key] ?? 240) : nil)
                             // 터미널을 트리에서 빼면 SwiftTerm 이 PTY 를 닫는다(D-27). 바깥 틀만 0 으로 하고
                             // 위쪽을 남긴 채 잘라낸다. 키 입력은 `isActive` 가 꺼지면서 TerminalPane 이 놓는다.
                             .frame(maxHeight: collapsed ? 0 : .infinity, alignment: .top)
@@ -279,8 +281,9 @@ struct ContentView: View {
             // 조율자는 `start(_:)` 가 설정·CLAUDE.md 를 쓴 뒤에만 이 가지에 온다.
             let sessionID = store.sessionID(for: target)
             TerminalPane(script: store.launchScript(for: target, sessionID: sessionID),
-                         isActive: isActive && !showingDashboard,
+                         isActive: isActive,
                          onExit: { _ in store.markDead(sessionID) },
+                         stillStarted: { [weak store] in store?.hasStarted(target) ?? false },
                          terminateRequested: store.isTerminalEndRequested(target))
         } else {
             waitingToStart(target)
@@ -289,7 +292,8 @@ struct ContentView: View {
 
     private var modeToggle: some View {
         HStack {
-            Picker("", selection: $showingDashboard) {
+            Picker("", selection: Binding(get: { showingDashboard },
+                                              set: { window.showingDashboard = $0 })) {
                 Text("터미널").tag(false)
                 Text("대시보드").tag(true)
             }
@@ -307,11 +311,11 @@ struct ContentView: View {
     private var startBar: some View {
         HStack(spacing: 8) {
             // 이슈 #20 — 레포 페인만 일괄로 접고 편다. 조율자는 그대로(사람이 말을 거는 곳).
-            Button(store.allVisibleReposCollapsed ? "레포 전부 펼치기" : "레포 전부 접기") {
-                store.toggleAllReposCollapsed()
+            Button(allReposCollapsed ? "레포 전부 펼치기" : "레포 전부 접기") {
+                store.toggleAllReposCollapsed(workspaceID: workspaceID)
             }
             // 대시보드가 덮고 있으면 보이지 않는 채로 바뀐다 — `전체 시작` 과 같은 이유로 잠근다.
-            .disabled(store.visibleRepos.isEmpty || showingDashboard)
+            .disabled(visibleRepos.isEmpty || showingDashboard)
             // 이슈 #63 — 세로 ↔ 2열. 마지막 선택을 기억한다(D-51).
             Button {
                 store.togglePaneArrangement()
@@ -322,11 +326,11 @@ struct ContentView: View {
             .help(store.paneArrangement == .grid ? "페인을 세로로 쌓습니다" : "페인을 2열로 놓습니다 — 조율자가 왼쪽 위")
             .disabled(showingDashboard)
             Spacer()
-            Button("전체 시작") { store.startAll() }
+            Button("전체 시작") { store.startAll(workspaceID: workspaceID) }
                 .keyboardShortcut(.return, modifiers: .command)
                 // 최종 리뷰 F1 — 대시보드가 덮고 있어도 이 버튼은 트리에 있어 ⌘↩ 가 먹는다.
                 // 그때 뜬 페인은 안 보이는 채로 출발한다. 터미널이 보일 때만 출발시킨다.
-                .disabled(!store.hasUnstartedPanes || showingDashboard)
+                .disabled(!hasUnstartedPanes || showingDashboard)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -352,7 +356,7 @@ struct ContentView: View {
                     // dispatchHistory() 는 최신이 먼저라 큐의 첫 항목은 last.
                     if let hint = DispatchPresentation.waitingHint(
                         queueCount: store.queueCount(for: target),
-                        firstSeq: store.dispatchHistory().last { $0.repoId == repo.id && $0.state == .queued }?.seq) {
+                        firstSeq: store.dispatchHistory(workspaceID: repo.workspaceId).last { $0.repoId == repo.id && $0.state == .queued }?.seq) {
                         Text(hint).font(.caption).foregroundStyle(.orange)
                     }
                 } else {
@@ -427,7 +431,14 @@ struct ContentView: View {
     private func shellButton(for repo: Repo) -> some View {
         let isOpen = store.shells.isOpen(repo)
         let app = store.shells.appName(for: repo)
-        return Button { store.shells.toggle(repo) } label: {
+        return Button {
+            store.shells.toggle(repo)
+            // 실패 이유는 앱에 하나인 스토어 값이다. 누른 이 창이 가져와 띄운다 — 모든 창에 같은 알림이 뜨지 않게.
+            if let problem = store.shells.problem {
+                store.shells.problem = nil
+                shellProblem = problem
+            }
+        } label: {
             HStack(spacing: 4) {
                 Image(systemName: "apple.terminal")
                 Text(isOpen ? "닫기" : "열기")
@@ -445,7 +456,7 @@ struct ContentView: View {
 
     /// 막을 이유가 있으면 확인창 대신 이유를 보여준다. 확인창까지 갔다가 거절당하면 헷갈린다.
     private func requestDelete() {
-        guard let w = store.selectedWorkspace else { return }
+        guard let w = currentWorkspace else { return }
         if let refusal = store.deletionRefusal(for: w.id) {
             deleteRefusal = refusal.message
         } else {
@@ -456,6 +467,11 @@ struct ContentView: View {
     private func performDelete(_ w: Workspace) {
         do {
             try store.deleteWorkspace(w.id)
+            // 지운 워크스페이스의 창은 닫는다(스펙 8절). 실행 중이면 삭제가 막히므로 확인 없이.
+            // 열린 목록에서 빼는 것(`workspaceDeleted`)은 창 관리자가 닫힐 때 한다.
+            // 확인창이 내려간 다음 차례에 — 시트가 붙은 채 창을 닫지 않는다.
+            let closeThis = actions.closeThis
+            DispatchQueue.main.async { closeThis() }
         } catch let refusal as WorkspaceOps.Refusal {
             deleteRefusal = refusal.message
         } catch {
@@ -478,15 +494,14 @@ struct ContentView: View {
 
     /// `~/.dure` 는 숨김 폴더라 Finder 에서 찾기 어렵다.
     private func revealWorkspaceFolder() {
-        guard let id = store.selectedWorkspaceID else { return }
-        try? WorkspaceFolder.ensure(id)
-        NSWorkspace.shared.activateFileViewerSelecting([WorkspaceFolder.url(for: id)])
+        try? WorkspaceFolder.ensure(workspaceID, root: store.workspacesRoot)
+        NSWorkspace.shared.activateFileViewerSelecting([WorkspaceFolder.url(for: workspaceID, root: store.workspacesRoot)])
     }
 
     // MARK: - 폴더 선택
 
     private func pickRepoFolder() {
-        guard let wsID = store.selectedWorkspaceID else { return }
+        let wsID = workspaceID
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -612,8 +627,4 @@ struct GitChip: View {
             .foregroundStyle(status.isClean ? .secondary : .primary)
         }
     }
-}
-
-#Preview {
-    ContentView(observer: ObserverStore())
 }

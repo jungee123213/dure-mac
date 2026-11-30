@@ -6,23 +6,39 @@ import SwiftTerm
 struct TerminalPane: NSViewRepresentable {
     /// `Spawn.script(…)` 가 만든 셸 스크립트. 레포 페인인지 조율자인지는 스토어가 정한다 (#16).
     let script: String
-    /// D-27 — 숨긴 층의 페인인가. 숨긴 터미널이 first responder 로 남아 있으면
+    /// 가려진 페인인가(대시보드가 덮은 동안, D-27 · D-52 — 숨은 워크스페이스 층은 없어졌다). 숨긴 터미널이 first responder 로 남아 있으면
     /// **타이핑이 안 보이는 페인으로 들어간다.**
     var isActive: Bool = true
     /// PTY 가 죽으면 부른다. F4 의 `dead` 는 훅이 아니라 이 경로로 들어온다.
     var onExit: (Int32?) -> Void = { _ in }
-    /// SwiftUI 가 이 뷰를 걷어낼 때 프로세스도 끝낼까. 레포 · 조율자 페인은 **끄지 않는다**(기본값) —
-    /// 층을 바꿔도 페인이 살아 있어야 하고(D-27) 종료는 사람이 claude 안에서 한다. 감시자 묻기 페인만 켠다:
+    /// SwiftUI 가 이 뷰를 걷어낼 때 **무조건** 프로세스도 끝낼까. 레포 · 조율자 페인은 **끄지 않는다**(기본값) —
+    /// 대시보드로 덮어도 페인이 살아 있어야 하고(D-27) 종료는 사람이 claude 안에서 한다. 감시자 묻기 페인만 켠다:
     /// 닫기 = 대화 끝이고, 안 끄면 보이지 않는 claude 가 남는다.
     var terminateOnDismantle = false
+    /// 스토어가 아직 이 페인을 시작한 것으로 보는가. 걷어내는 순간 이 값이 거짓이면(창 닫기의 `closeWorkspace` → `markDead`
+    /// 가 `startedPanes` 에서 뺀 뒤) 터미널을 끝낸다 — SwiftTerm 해제(`LocalProcess.deinit`)는 신호 없이 fd 만 닫아
+    /// Codex TUI 가 "Reconnecting…" 으로 남기 때문이다(D-52, 스펙 5절). 대시보드 전환 · 접기 · 배치 전환은 뷰를 걷어내지 않으므로
+    /// (D-27) 이 조건에 닿지 않는다. 기본값은 참 — 스토어와 무관한 터미널(감시자 묻기)은 이 경로를 쓰지 않는다.
+    var stillStarted: () -> Bool = { true }
     /// 스토어가 이 페인을 끝내라고 요청했다(Codex 서버가 먼저 죽음 — `PaneTermination`). 참이 되면 PTY 를 끝내고
-    /// `onExit` 를 부른다. 걷어낼 때 끄는 것(`terminateOnDismantle`)과 다르다 — 층 전환은 페인을 살려 둔다(D-27).
+    /// `onExit` 를 부른다. 걷어낼 때 끄는 것(`terminateOnDismantle`)과 다르다 — 대시보드 전환은 페인을 살려 둔다(D-27). 창을 닫을 때의 종료는 이 요청으로 한다(D-52).
     var terminateRequested = false
 
-    func makeCoordinator() -> Coordinator { Coordinator(onExit: onExit, terminateOnDismantle: terminateOnDismantle) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onExit: onExit, terminateOnDismantle: terminateOnDismantle, stillStarted: stillStarted)
+    }
+
+    /// 걷어낼 때 터미널을 끝낼지. 이미 끝난 프로세스(`exited`)에는 신호를 보내지 않는다 — pid 가 재사용됐을 수 있다.
+    nonisolated static func shouldTerminate(onDismantle: Bool, stillStarted: Bool, exited: Bool) -> Bool {
+        !exited && (onDismantle || !stillStarted)
+    }
 
     static func dismantleNSView(_ nsView: LocalProcessTerminalView, coordinator: Coordinator) {
-        if coordinator.terminateOnDismantle { nsView.terminate() }
+        if shouldTerminate(onDismantle: coordinator.terminateOnDismantle,
+                           stillStarted: coordinator.stillStarted(),
+                           exited: coordinator.hasExited) {
+            nsView.terminate()
+        }
     }
 
     func makeNSView(context: Context) -> LocalProcessTerminalView {
@@ -38,7 +54,7 @@ struct TerminalPane: NSViewRepresentable {
         // 한글 입력 세션을 쥐고 있으면, 활성화가 그 세션을 끊어 조합 중이던 글자를 확정시키고
         // 입력칸 값이 바뀐다 → 갱신 중 상태 변경 → AttributeGraph 순환 → 이 뷰가 두 번 만들어지고
         // (claude 도 두 개) 버려진 뷰를 건드려 크래시. 활성화는 아래 비동기 블록에서 한다.
-        // 최종 리뷰 F1 — 숨긴 채로 만들어진 페인(대시보드 아래·다른 워크스페이스 층)이
+        // 최종 리뷰 F1 — 숨긴 채로 만들어진 페인(대시보드 아래)이
         // 여기서 포커스를 가져가면 **키 입력이 안 보이는 claude 로 들어간다.**
         // updateNSView 의 해제보다 이 블록이 늦게 돌기 때문에 여기서도 막아야 한다.
         let active = isActive
@@ -71,9 +87,12 @@ struct TerminalPane: NSViewRepresentable {
         let terminateOnDismantle: Bool
         /// `onExit` 는 한 번만 — 요청으로 끝낸 뒤 진짜 종료 신호가 와도 두 번 부르지 않는다.
         private var exited = false
-        init(onExit: @escaping (Int32?) -> Void, terminateOnDismantle: Bool) {
+        var hasExited: Bool { exited }
+        let stillStarted: () -> Bool
+        init(onExit: @escaping (Int32?) -> Void, terminateOnDismantle: Bool, stillStarted: @escaping () -> Bool = { true }) {
             self.onExit = onExit
             self.terminateOnDismantle = terminateOnDismantle
+            self.stillStarted = stillStarted
         }
 
         func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}

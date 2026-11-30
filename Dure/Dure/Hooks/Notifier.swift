@@ -13,6 +13,9 @@ enum Notifier {
     private(set) static var authorized = false
     private static let delegate = ForegroundPresenter()
 
+    /// 이슈 #67 — 배너를 누르면 그 세션 id(`dure_session`)를 넘긴다. 앱이 그 워크스페이스 창을 앞으로 가져온다.
+    static var onOpenSession: ((String) -> Void)?
+
     static func configure() {
         let center = UNUserNotificationCenter.current()
         center.delegate = delegate
@@ -47,6 +50,17 @@ enum Notifier {
                                     willPresent notification: UNNotification,
                                     withCompletionHandler handler: @escaping (UNNotificationPresentationOptions) -> Void) {
             handler([.banner, .sound])
+        }
+
+        func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                    didReceive response: UNNotificationResponse,
+                                    withCompletionHandler handler: @escaping () -> Void) {
+            // 기본 동작(배너 누름)만. 알림 센터에서 지움 · 다른 동작은 무시한다.
+            if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+               let session = response.notification.request.content.userInfo["dure_session"] as? String {
+                Task { @MainActor in Notifier.onOpenSession?(session) }
+            }
+            handler()
         }
     }
 }

@@ -18,8 +18,9 @@ struct TestHostApp: App {
 }
 
 struct DureApp: App {
-    /// 이슈 #23 — 메인 창과 감시자 창이 같은 스토어를 본다.
-    @State private var observer = ObserverStore()
+    /// 이슈 #67 · D-52 — 스토어 · 감시자 · 수집기 · 워크스페이스 창은 앱 대리자가 하나씩 쥔다.
+    /// 워크스페이스 창은 AppKit `NSWindow` 라 장면이 아니다. 장면은 감시자 · 작업 흐름 둘뿐이고, 기동 때 저절로 뜨는 창은 없다(스파이크).
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     /// 앱 본체가 시작됐나(테스트가 "테스트 호스트에서는 안 뜬다" 를 확인한다).
     static private(set) var didLaunch = false
@@ -37,27 +38,41 @@ struct DureApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
-            ContentView(observer: observer)
-        }
-        .defaultSize(width: 1100, height: 800)
-        .commands {
-            // 1차에서는 탭·분할 명령을 두지 않는다 (ADR-13).
-            CommandGroup(replacing: .newItem) {}
-            ObserverCommands()
-        }
-
         // 감시자는 워크스페이스에 속하지 않는다 — 별도 창(D-25 와 같은 이유: 듀얼 모니터에서 옆에 둔다).
         Window("감시자", id: "observer") {
-            ObserverView(observer: observer)
+            ObserverView(observer: appDelegate.observer)
         }
         .defaultSize(width: 1100, height: 760)
+        .commands {
+            // 1차에서는 탭·분할 명령을 두지 않는다 (ADR-13).
+            WorkspaceCommands(windows: appDelegate.windows, store: appDelegate.store)
+            ObserverCommands()
+        }
 
         // 이슈 #40 — 배분 작업 흐름 안내. 읽기 전용.
         Window("작업 흐름", id: "workflow") {
             WorkflowGuideView()
         }
         .defaultSize(width: 720, height: 760)
+    }
+}
+
+/// 이슈 #67 — ⌘N 새 워크스페이스 · 워크스페이스 열기(열린 것에 체크).
+struct WorkspaceCommands: Commands {
+    let windows: WorkspaceWindows
+    let store: DureStore
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("새 워크스페이스…") { windows.newWorkspaceFromMenu() }
+                .keyboardShortcut("n")
+            Menu("워크스페이스 열기") {
+                ForEach(store.workspaces) { w in
+                    // 체크 = 열려 있음. 누르면 앞으로(없으면 연다).
+                    Toggle(w.name, isOn: Binding(get: { windows.isOpen(w.id) }, set: { _ in windows.open(w.id) }))
+                }
+            }
+        }
     }
 }
 
