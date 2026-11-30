@@ -64,12 +64,7 @@ final class WorkspaceWindows: NSObject, NSWindowDelegate {
             return
         }
         guard let workspace = store.workspace(workspaceID) else { return }
-
-        // 폴더 · 지도를 준비한다(예전 선택이 하던 일). 창 상태는 `context.md` 를 읽어 둔다.
-        store.openWorkspaceFolder(workspaceID)
-        // 브랜치 표시가 늦지 않게 이 워크스페이스 레포만 한 번 읽는다(예전 선택 때의 `refreshAllGit` 자리).
-        for repo in store.repos(in: workspaceID) { store.refreshGit(for: repo) }
-        let model = WorkspaceWindowModel(workspaceID: workspaceID, root: store.workspacesRoot)
+        let model = prepareModel(workspaceID)
 
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: Self.defaultContentSize),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -79,15 +74,7 @@ final class WorkspaceWindows: NSObject, NSWindowDelegate {
         window.tabbingMode = .disallowed
         window.title = workspace.name
         window.contentMinSize = Self.minContentSize
-
-        let hosting = NSHostingView(rootView: WorkspaceWindowView(
-            store: store, window: model, actions: actions(for: workspaceID)))
-        // 최소 크기만 화면에서 받는다. 내용 크기로 창을 맞추게 두면 autosave 된 프레임을 덮을 수 있다.
-        hosting.sizingOptions = [.minSize]
-        // 사이드바 토글 같은 툴바는 SwiftUI 가 창에 올리게 두고(`.toolbars`), 제목은 관리자가 쥔다(`.title` 을 빼 — `trackTitle`).
-        // 기본값에 기대지 않으려 명시한다(macOS 14).
-        hosting.sceneBridgingOptions = [.toolbars]
-        window.contentView = hosting
+        window.contentView = hostingView(workspaceID, model: model)
 
         // 지난 위치 · 크기가 있으면 그대로(AppKit autosave). 없으면 기본 크기로 앞 창에서 계단식.
         let name = Self.frameName(workspaceID)
@@ -111,6 +98,81 @@ final class WorkspaceWindows: NSObject, NSWindowDelegate {
         list.save(to: settings)
         trackTitle(workspaceID, token: slot.titleToken)
 
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    /// D-53 — 창(`hostID`)에서 다른 워크스페이스를 골랐다. 떠 있으면 앞으로, 고른 창이 없으면 새 창,
+    /// 아니면 그 창에 "이 창에서 / 새 창에서" 를 묻는다. 사이드바 이름 메뉴 · 새 워크스페이스 · 메뉴 막대가 쓴다.
+    /// 알림 · Dock 은 묻지 않는다(`open`).
+    func choose(_ workspaceID: String, from hostID: String?) {
+        guard let target = store.workspace(workspaceID) else { return }
+        let host = hostID.flatMap { id in slots[id].map { (id, $0) } }
+        switch OpenChoice.route(targetOpen: slots[workspaceID] != nil,
+                                hasHost: host != nil && hostID != workspaceID) {
+        case .bringForward, .newWindow:
+            open(workspaceID)
+        case .ask:
+            guard let (hostID, slot) = host else { return }
+            let window = slot.window
+            // 시트가 이미 붙어 있으면(내려가는 중인 이름 시트 등) AppKit 이 그 뒤에 줄 세운다 — 막으면 새로 만든 워크스페이스가 안 열린다.
+            let running = store.runningPaneCount(in: hostID)
+            let alert = NSAlert()
+            alert.messageText = OpenChoice.question(name: target.name)
+            alert.informativeText = OpenChoice.detail(currentName: store.workspace(hostID)?.name ?? "",
+                                                      runningPanes: running)
+            // 기본(⏎)은 아무것도 닫지 않는 쪽.
+            alert.addButton(withTitle: "새 창에서")
+            alert.addButton(withTitle: "이 창에서").hasDestructiveAction = running > 0
+            alert.addButton(withTitle: "취소")
+            window.makeKeyAndOrderFront(nil)
+            alert.beginSheetModal(for: window) { [weak self] response in
+                // 시트가 다 내려간 다음 차례에 — 시트가 붙은 채 다른 창을 키로 만들거나 화면을 갈지 않는다.
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch response {
+                    case .alertFirstButtonReturn: self.open(workspaceID)
+                    case .alertSecondButtonReturn: self.replace(hostID, with: workspaceID)
+                    default: break
+                    }
+                }
+            }
+        }
+    }
+
+    /// D-53 — 이 창에서 열기. 지금 워크스페이스를 창을 닫을 때처럼 정리하고(편집 저장 · 페인 종료), 창은 그대로 둔 채
+    /// 화면만 새 워크스페이스로 간다. 창 위치 · 크기는 이어 쓰고 새 워크스페이스 이름으로 기억한다.
+    private func replace(_ hostID: String, with workspaceID: String) {
+        guard let old = slots[hostID], store.workspace(workspaceID) != nil else { return }
+        // 고르는 사이 다른 길(메뉴 등)로 이미 떴으면 그 창을 앞으로 — 같은 워크스페이스 창은 하나다.
+        if slots[workspaceID] != nil { open(workspaceID); return }
+        let window = old.window
+
+        // 화면을 갈기 전에 동기로 끝낸다 — 터미널 뷰가 걷힐 때 `stillStarted` 가 거짓이어야 PTY 를 끝낸다(D-52).
+        leave(old)
+        store.closeWorkspace(hostID)
+
+        let frame = window.frame
+        window.saveFrame(usingName: Self.frameName(hostID))
+        window.setFrameAutosaveName("")
+        let model = prepareModel(workspaceID)
+        let slot = Slot(window: window, model: model)
+        slots[hostID] = nil
+        slots[workspaceID] = slot
+        if let i = openIDs.firstIndex(of: hostID) { openIDs[i] = workspaceID } else { openIDs.append(workspaceID) }
+        list.replaced(hostID, with: workspaceID)
+        list.save(to: settings)
+
+        // 옛 화면이 여기서 풀리며 그 터미널이 끝난다.
+        window.contentView = hostingView(workspaceID, model: model)
+        // 이 창의 위치 · 크기를 그대로 이어 쓴다 — 새 이름에 저장된 프레임이 있어도 덮는다.
+        if !window.setFrameAutosaveName(Self.frameName(workspaceID)) {
+            NSLog("[Dure] 창 프레임 이름을 쓸 수 없다(이미 쓰는 창이 있다): \(Self.frameName(workspaceID))")
+        }
+        if window.frame != frame { window.setFrame(frame, display: true) }
+        window.saveFrame(usingName: Self.frameName(workspaceID))
+
+        window.title = store.workspace(workspaceID)?.name ?? ""
+        trackTitle(workspaceID, token: slot.titleToken)
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -144,7 +206,7 @@ final class WorkspaceWindows: NSObject, NSWindowDelegate {
         list.save(to: settings)
     }
 
-    /// 그 창에 새 워크스페이스 이름 시트를 띄운다 — 사이드바 `+`(앞으로 ⌘N 도 키 창으로 여기를 부른다).
+    /// 그 창에 새 워크스페이스 이름 시트를 띄운다 — 사이드바 이름 메뉴의 `새 워크스페이스…`(⌘N 도 키 창으로 여기를 부른다).
     func showNewWorkspaceSheet(in workspaceID: String) {
         guard let slot = slots[workspaceID] else { return }
         slot.window.makeKeyAndOrderFront(nil)
@@ -158,6 +220,11 @@ final class WorkspaceWindows: NSObject, NSWindowDelegate {
         guard let target else { NSSound.beep(); return }
         open(target)
         showNewWorkspaceSheet(in: target)
+    }
+
+    /// 메뉴 막대 "워크스페이스 열기" — 키 워크스페이스 창에서 고른 것으로 본다(없으면 묻지 않고 새 창).
+    func chooseFromMenu(_ workspaceID: String) {
+        choose(workspaceID, from: keyWorkspaceID)
     }
 
     /// Dock 다시 열기 · 알림 · ⌘N 이 쓰는 "다시 열 워크스페이스".
@@ -255,6 +322,25 @@ final class WorkspaceWindows: NSObject, NSWindowDelegate {
         return openIDs.last.flatMap { slots[$0]?.window }
     }
 
+    /// 폴더 · 지도를 준비하고(예전 선택이 하던 일) 창 상태를 만든다. 창 상태는 `context.md` 를 읽어 둔다.
+    private func prepareModel(_ workspaceID: String) -> WorkspaceWindowModel {
+        store.openWorkspaceFolder(workspaceID)
+        // 브랜치 표시가 늦지 않게 이 워크스페이스 레포만 한 번 읽는다(예전 선택 때의 `refreshAllGit` 자리).
+        for repo in store.repos(in: workspaceID) { store.refreshGit(for: repo) }
+        return WorkspaceWindowModel(workspaceID: workspaceID, root: store.workspacesRoot)
+    }
+
+    private func hostingView(_ workspaceID: String, model: WorkspaceWindowModel) -> NSView {
+        let hosting = NSHostingView(rootView: WorkspaceWindowView(
+            store: store, window: model, actions: actions(for: workspaceID)))
+        // 최소 크기만 화면에서 받는다. 내용 크기로 창을 맞추게 두면 autosave 된 프레임을 덮을 수 있다.
+        hosting.sizingOptions = [.minSize]
+        // 사이드바 토글 같은 툴바는 SwiftUI 가 창에 올리게 두고(`.toolbars`), 제목은 관리자가 쥔다(`.title` 을 빼 — `trackTitle`).
+        // 기본값에 기대지 않으려 명시한다(macOS 14).
+        hosting.sceneBridgingOptions = [.toolbars]
+        return hosting
+    }
+
     /// 편집 중인 `context.md` 를 한 번만 저장한다(창마다).
     private func leave(_ slot: Slot) {
         guard !slot.left else { return }
@@ -275,7 +361,7 @@ final class WorkspaceWindows: NSObject, NSWindowDelegate {
 
     private func actions(for workspaceID: String) -> WorkspaceWindowActions {
         WorkspaceWindowActions(
-            open: { [weak self] id in self?.open(id) },
+            choose: { [weak self] id in self?.choose(id, from: workspaceID) },
             newWorkspace: { [weak self] in self?.showNewWorkspaceSheet(in: workspaceID) },
             closeThis: { [weak self] in self?.close(workspaceID) },
             isOpen: { [weak self] id in self?.isOpen(id) ?? false })

@@ -68,8 +68,8 @@ struct WorkspaceCommands: Commands {
                 .keyboardShortcut("n")
             Menu("워크스페이스 열기") {
                 ForEach(store.workspaces) { w in
-                    // 체크 = 열려 있음. 누르면 앞으로(없으면 연다).
-                    Toggle(w.name, isOn: Binding(get: { windows.isOpen(w.id) }, set: { _ in windows.open(w.id) }))
+                    // 체크 = 열려 있음. 누르면 앞으로, 없으면 키 창에서 이 창에서 / 새 창에서 를 묻는다(D-53).
+                    Toggle(w.name, isOn: Binding(get: { windows.isOpen(w.id) }, set: { _ in windows.chooseFromMenu(w.id) }))
                 }
             }
         }

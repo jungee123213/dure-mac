@@ -54,6 +54,19 @@ nonisolated struct OpenWorkspaceList: Equatable {
 
     mutating func becameKey(_ id: String) { lastKey = id }
 
+    /// D-53 — 한 창에서 다른 워크스페이스를 "이 창에서" 열었다. 새 것이 옛 것의 자리(되살릴 순서)를 잇고,
+    /// 옛 것이 키 창이었으면 키 창도 잇는다. 새 것이 이미 목록에 있으면 옛 것만 뺀다.
+    mutating func replaced(_ old: String, with new: String) {
+        if ids.contains(new) {
+            ids.removeAll { $0 == old }
+        } else if let i = ids.firstIndex(of: old) {
+            ids[i] = new
+        } else {
+            ids.append(new)
+        }
+        if lastKey == old { lastKey = new }
+    }
+
     /// 종료 중에 창이 닫히는 건 사람이 닫은 게 아니다 — 목록을 지키려고 아무것도 안 한다.
     mutating func closedByPerson(_ id: String) {
         guard !terminating else { return }

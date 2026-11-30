@@ -3,8 +3,8 @@ import UniformTypeIdentifiers
 
 /// 이슈 #67 — 워크스페이스 창에 넘기는 동작. 화면은 창 관리자(`WorkspaceWindows`)를 직접 모른다.
 struct WorkspaceWindowActions {
-    /// 그 워크스페이스 창을 열거나 앞으로 가져온다. 이 창은 그대로다.
-    var open: (String) -> Void
+    /// 이 창에서 다른 워크스페이스를 골랐다(D-53). 떠 있으면 그 창을 앞으로, 아니면 이 창에서 / 새 창에서 를 묻는다.
+    var choose: (String) -> Void
     /// 이 창에 새 워크스페이스 이름 시트를 띄운다.
     var newWorkspace: () -> Void
     /// 이 창을 확인 없이 닫는다(삭제 뒤 — 실행 중인 페인이 없다).
@@ -44,8 +44,8 @@ struct WorkspaceWindowView: View {
                 }
             }
         }
-        // `+` · ⌘N 은 사이드바가 접혀 있어도 눌린다 — 시트 · 확인창은 늘 있는 분할 뷰 루트에 둔다(사이드바 List 에 달면 접힌 동안 뜨지 않는다).
-        // `+` · ⌘N 이 창 상태에 남긴 요청을 시트로 바꾼다.
+        // `새 워크스페이스…` · ⌘N 은 사이드바가 접혀 있어도 눌린다 — 시트 · 확인창은 늘 있는 분할 뷰 루트에 둔다(사이드바 List 에 달면 접힌 동안 뜨지 않는다).
+        // `새 워크스페이스…` · ⌘N 이 창 상태에 남긴 요청을 시트로 바꾼다.
         .onChange(of: window.newWorkspaceRequested, initial: true) { _, requested in
             guard requested else { return }
             window.newWorkspaceRequested = false
@@ -55,10 +55,11 @@ struct WorkspaceWindowView: View {
             WorkspaceSheet(mode: mode) { name, kind in
                 switch mode {
                 case .create:
-                    // 만들면 새 창으로 연다(스토어는 선택을 모른다). 시트가 내려간 다음 차례에 — 시트가 붙은 채 다른 창을 키로 만들지 않는다.
+                    // 만들면 다른 워크스페이스를 고를 때처럼 이 창에서 / 새 창에서 를 묻는다(D-53).
+                    // 시트가 내려간 다음 차례에 — 시트가 붙은 채 묻기 시트를 띄우거나 다른 창을 키로 만들지 않는다.
                     if let made = store.addWorkspace(name: name, defaultAgentKind: kind) {
-                        let open = actions.open
-                        DispatchQueue.main.async { open(made.id) }
+                        let choose = actions.choose
+                        DispatchQueue.main.async { choose(made.id) }
                     }
                 case .rename(let w): store.renameWorkspace(w.id, to: name)
                 }
@@ -104,7 +105,7 @@ struct WorkspaceWindowView: View {
 
     private var hasUnstartedPanes: Bool { store.hasUnstartedPanes(workspaceID: workspaceID) }
 
-    /// "다른 워크스페이스 열기" 메뉴 — 이 창의 것은 뺀다.
+    /// 이름 메뉴의 목록 — 이 창의 것은 뺀다.
     private var otherWorkspaces: [Workspace] { store.workspaces.filter { $0.id != workspaceID } }
 
     // MARK: - 사이드바 (F1 워크스페이스)
@@ -113,10 +114,33 @@ struct WorkspaceWindowView: View {
         List {
             Section("워크스페이스") {
                 HStack(spacing: 4) {
-                    Text(currentWorkspace?.name ?? "")
-                        .font(.body.bold())
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    // D-53 — 이름을 누르면 다른 워크스페이스 목록. 고르면 이 창에서 / 새 창에서 를 묻는다(인텔리제이처럼).
+                    Menu {
+                        if otherWorkspaces.isEmpty {
+                            Text("다른 워크스페이스가 없습니다")
+                        }
+                        ForEach(otherWorkspaces) { w in
+                            // 이미 창이 떠 있는 것은 체크 표시. 누르면 묻지 않고 그 창을 앞으로.
+                            Toggle(WorkspaceSummary.label(name: w.name, store.summary(for: w.id)),
+                                   isOn: Binding(get: { actions.isOpen(w.id) },
+                                                 set: { _ in actions.choose(w.id) }))
+                        }
+                        Divider()
+                        Button("새 워크스페이스…") { actions.newWorkspace() }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(currentWorkspace?.name ?? "")
+                                .font(.body.bold())
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .help("다른 워크스페이스 열기 · 새 워크스페이스")
                     Spacer(minLength: 0)
 
                     Menu {
@@ -147,27 +171,6 @@ struct WorkspaceWindowView: View {
                 .font(.caption)
                 // 바꾸면 이 워크스페이스에서 새로 시작하는 페인이 이 CLI 로 뜬다. 이번 실행에 이미 세션이 있는 페인은 그 CLI 그대로(`DureStore.start`).
                 .help("새로 시작하는 페인부터 적용합니다.")
-
-                // 이슈 #67 — 예전 워크스페이스 Picker. 고르면 그 창을 열거나 앞으로 가져오고, 이 창은 그대로다.
-                HStack(spacing: 4) {
-                    Menu("다른 워크스페이스 열기") {
-                        if otherWorkspaces.isEmpty {
-                            Text("다른 워크스페이스가 없습니다")
-                        }
-                        ForEach(otherWorkspaces) { w in
-                            // 이미 창이 떠 있는 것은 체크 표시. 눌러도 닫지 않고 앞으로 가져온다.
-                            Toggle(WorkspaceSummary.label(name: w.name, store.summary(for: w.id)),
-                                   isOn: Binding(get: { actions.isOpen(w.id) },
-                                                 set: { _ in actions.open(w.id) }))
-                        }
-                    }
-                    .menuStyle(.borderlessButton)
-                    .font(.caption)
-
-                    Button { actions.newWorkspace() } label: { Image(systemName: "plus") }
-                        .buttonStyle(.borderless)
-                        .help("새 워크스페이스 — 새 창으로 엽니다")
-                }
             }
 
             Section("레포") {

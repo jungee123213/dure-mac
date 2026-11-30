@@ -14,7 +14,7 @@ final class WorkspaceWindowModel {
     var showingDashboard = false
     /// 이슈 #20 — 접히기 전 페인 높이(페인 키 → 높이).
     var paneHeights: [String: CGFloat] = [:]
-    /// 이 창에 새 워크스페이스 이름 시트를 띄워 달라는 요청(#67 — `+` · 앞으로 ⌘N). 화면이 받아 시트를 띄우고 내린다.
+    /// 이 창에 새 워크스페이스 이름 시트를 띄워 달라는 요청(#67 — 이름 메뉴의 `새 워크스페이스…` · ⌘N). 화면이 받아 시트를 띄우고 내린다.
     var newWorkspaceRequested = false
     /// `context.md` 의 내용. 대시보드가 편집한다.
     var contextText: String = ""

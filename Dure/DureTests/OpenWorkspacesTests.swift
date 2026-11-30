@@ -60,6 +60,48 @@ struct OpenWorkspacesTests {
         #expect(OpenWorkspaces.load(from: s).legacy == "w2")
         #expect(s.object(forKey: OpenWorkspaces.legacyKey) as? String == "w2")
     }
+    // MARK: - 이 창에서 열기 (D-53)
+
+    @Test func 이_창에서_열면_그_자리를_새_워크스페이스가_잇는다() {
+        var l = OpenWorkspaceList(); l.opened("w1"); l.opened("w2"); l.becameKey("w1")
+        l.replaced("w1", with: "w3")
+        #expect(l.ids == ["w3", "w2"])
+        #expect(l.lastKey == "w3")
+    }
+    @Test func 키_창이_아니던_창을_바꾸면_키_창은_그대로() {
+        var l = OpenWorkspaceList(); l.opened("w1"); l.opened("w2"); l.becameKey("w2")
+        l.replaced("w1", with: "w3")
+        #expect(l.ids == ["w3", "w2"] && l.lastKey == "w2")
+    }
+    @Test func 바꿀_워크스페이스가_이미_목록에_있으면_옛것만_뺀다() {
+        var l = OpenWorkspaceList(); l.opened("w1"); l.opened("w2")
+        l.replaced("w1", with: "w2")
+        #expect(l.ids == ["w2"])
+    }
+    @Test func 목록에_없던_창을_바꾸면_뒤에_넣는다() {
+        var l = OpenWorkspaceList(); l.opened("w1")
+        l.replaced("gone", with: "w3")
+        #expect(l.ids == ["w1", "w3"])
+    }
+
+    @Test func 떠_있는_워크스페이스는_묻지_않고_앞으로() {
+        #expect(OpenChoice.route(targetOpen: true, hasHost: true) == .bringForward)
+        #expect(OpenChoice.route(targetOpen: true, hasHost: false) == .bringForward)
+    }
+    @Test func 고른_창이_없으면_묻지_않고_새_창() {
+        #expect(OpenChoice.route(targetOpen: false, hasHost: false) == .newWindow)
+    }
+    @Test func 창에서_고르면_어디서_열지_묻는다() {
+        #expect(OpenChoice.route(targetOpen: false, hasHost: true) == .ask)
+    }
+    @Test func 묻는_문구() {
+        #expect(OpenChoice.question(name: "부키") == "‘부키’ 워크스페이스를 어디서 열까요?")
+        #expect(OpenChoice.detail(currentName: "두레", runningPanes: 0)
+                == "이 창에서 열면 ‘두레’ 워크스페이스는 닫힙니다.")
+        #expect(OpenChoice.detail(currentName: "두레", runningPanes: 3)
+                == "이 창에서 열면 ‘두레’ 워크스페이스는 닫히고 실행 중인 페인 3개가 종료됩니다.")
+    }
+
     @Test func Dock_다시_열기는_마지막_키_창_지워졌으면_첫_번째() {
         #expect(OpenWorkspaces.reopenTarget(lastKey: "w2", available: ["w1", "w2"]) == "w2")
         #expect(OpenWorkspaces.reopenTarget(lastKey: "gone", available: ["w1"]) == "w1")
