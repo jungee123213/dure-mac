@@ -55,4 +55,16 @@ struct PaneTerminationTests {
         r.clear("repo:r1")
         #expect(r.keys.isEmpty)
     }
+
+    /// D-52 — 창을 닫아 `markDead` 가 시작 표시를 지운 뒤 뷰가 걷히면 터미널을 끝낸다. 대시보드 전환 등은 뷰를 걷지 않는다.
+    @Test func 걷어낼_때_스토어가_더_이상_시작으로_보지_않으면_터미널을_끝낸다() {
+        #expect(TerminalPane.shouldTerminate(onDismantle: false, stillStarted: false, exited: false))
+        #expect(!TerminalPane.shouldTerminate(onDismantle: false, stillStarted: true, exited: false))
+        #expect(TerminalPane.shouldTerminate(onDismantle: true, stillStarted: true, exited: false))
+    }
+
+    @Test func 이미_끝난_터미널에는_걷어낼_때_신호를_보내지_않는다() {
+        #expect(!TerminalPane.shouldTerminate(onDismantle: false, stillStarted: false, exited: true))
+        #expect(!TerminalPane.shouldTerminate(onDismantle: true, stillStarted: false, exited: true))
+    }
 }

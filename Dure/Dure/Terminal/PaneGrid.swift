@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 /// 이슈 #63 · D-51 — 페인 배치. 시작 바 버튼으로 바꾸고 마지막 선택을 기억한다(앱 전체 하나).
-/// 화면 상태라 DB 가 아니라 설정에 둔다(`LastWorkspace` 와 같은 이유).
+/// 화면 상태라 DB 가 아니라 설정에 둔다(`OpenWorkspaces` 와 같은 이유).
 nonisolated enum PaneArrangement: String, CaseIterable, Sendable {
     /// 세로 스택 — 조율자가 맨 위(ADR-13).
     case stack

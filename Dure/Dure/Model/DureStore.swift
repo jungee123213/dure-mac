@@ -19,27 +19,6 @@ final class DureStore {
     private(set) var usageByAgent: [String: UsageTotals] = [:]
     /// 레포별 git 상태. F8. 읽기 실패는 값을 지우지 않는다 (D-13).
     private(set) var git = GitStatusCache()
-    /// `context.md` 의 내용. 대시보드가 편집한다.
-    var contextText: String = ""
-    /// `contextText` 를 읽어온 워크스페이스. 다른 워크스페이스의 글을 엉뚱한 곳에 쓰지 않기 위한 표식이다.
-    @ObservationIgnored private var contextLoadedFor: String?
-    /// 읽어온(또는 마지막으로 저장한) 시점의 글. 이것과 달라야 "편집됨" 이다.
-    /// **관측 대상이다** — 대시보드의 "저장 안 됨" 표시가 이 값으로 바뀐다 (최종 리뷰 F3).
-    private var contextAsLoaded: String = ""
-    /// 편집을 시작할 때 디스크에서 읽은 결과. 저장할 때 디스크가 **이것과 같아야만** 쓴다 (F2).
-    @ObservationIgnored private var contextBase: WorkspaceFolder.ContextRead = .missing
-
-    /// 저장을 막은 이유. 대시보드가 띄운다.
-    enum ContextProblem: Equatable {
-        /// 읽어온 뒤 앱 밖(Finder 로 연 편집기 등)에서 바뀌었다 (F2).
-        case changedOutside
-        /// 파일은 있는데 읽지 못했다 (F6). 빈 글로 덮어쓰면 문서가 사라진다.
-        case unreadable
-    }
-    private(set) var contextProblem: ContextProblem?
-
-    /// 저장 안 된 편집이 있는가.
-    var contextIsDirty: Bool { contextText != contextAsLoaded }
     /// 이미 출발한 페인의 키(`PaneTarget.key`). **자동 기동을 하지 않으므로** 여기 없는 페인은 아직 안 떴다.
     private(set) var startedPanes: Set<String> = []
     /// 이슈 #20 — 접힌 페인의 키. 메모리에만 둔다(앱을 다시 켜면 전부 펼침).
@@ -55,9 +34,8 @@ final class DureStore {
     /// 단계 4 — 배분 흐름. 스토어 상태는 클로저로 넘긴다(테스트 가능성). 출구는 받는 페인 종류로 고른다.
     /// Codex 전달이 성공하면 그 페인 런타임이 멈춘 큐를 지켜본다(`codexDelivered`) — Dispatcher 는 런타임을 모른다.
     @ObservationIgnored private(set) lazy var dispatcher = Dispatcher(
-        db: AppDatabase.queue,
-        messaging: LivePaneMessaging(codexToolchain: codexToolchain,
-                                     onCodexDelivered: { [unowned self] in self.codexDelivered(socket: $0, thread: $1) }),
+        db: deps.db,
+        messaging: deps.messaging(self),
         lookups: .init(
             // 레포 **id** 를 받는다. 모르는 id 면 "안 뜬 페인" 으로 답해 큐에 남긴다.
             repoPane: { [unowned self] id in
@@ -81,22 +59,8 @@ final class DureStore {
     @ObservationIgnored weak var observer: ObserverStore?
     /// 배분 기록이 바뀔 때 올린다. 대시보드 ④ · 페인 배지가 이걸 본다 (DB 를 관측할 수 없어서).
     private(set) var dispatchVersion = 0
-    var selectedWorkspaceID: String? {
-        willSet {
-            // 저장을 안 누르고 워크스페이스를 바꾸면 openWorkspaceFolder 가 contextText 를
-            // 덮어써 편집이 사라진다. 나가는 쪽 워크스페이스에 먼저 저장한다.
-            // 폴더가 없으면(deleteWorkspace 가 폴더를 지운 뒤 선택을 nil 로 바꾼다) 쓰지 않는다 —
-            // 쓰면 지운 워크스페이스 폴더가 되살아난다. 충돌 검사(F2)도 같은 경로를 탄다.
-            saveContextBeforeLeaving()
-        }
-        didSet {
-            LastWorkspace.remember(selectedWorkspaceID, in: settings)
-            refreshAllGit()
-            openWorkspaceFolder()
-        }
-    }
 
-    /// 이슈 #38 — 마지막에 보던 워크스페이스를 기억하는 곳. 앱은 `UserDefaults.standard`.
+    /// 화면 설정(페인 배치 등)을 기억하는 곳. 앱은 `UserDefaults.standard`.
     @ObservationIgnored private let settings: SettingsStore
 
     /// Codex 4단계 — 계정 한도(D-46). Codex 페인은 모두 같은 로그인이라 하나를 같이 쓴다. 판단은 `CodexLimitState`,
@@ -107,11 +71,17 @@ final class DureStore {
     @ObservationIgnored private var limitRecheckToken = 0
     /// 다시 보기 타이머(테스트에서 바꿀 수 있게). 실제는 메인 큐.
     @ObservationIgnored private let schedule: (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> Void
+    /// DB · `~/.dure` · 페인 출구 · Codex 런타임. 테스트가 가짜를 꽂는다(`Deps.live` 가 실제 값).
+    @ObservationIgnored let deps: Deps
+    /// 워크스페이스 폴더들이 사는 곳(`home/workspaces`).
+    var workspacesRoot: URL { deps.home.appendingPathComponent("workspaces", isDirectory: true) }
 
     init(settings: SettingsStore = UserDefaults.standard,
-         schedule: @escaping (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> Void = CodexPaneRuntime.mainAfter) {
+         schedule: @escaping (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> Void = CodexPaneRuntime.mainAfter,
+         deps: Deps = .live) {
         self.settings = settings
         self.schedule = schedule
+        self.deps = deps
         self.paneArrangement = PaneArrangement.saved(in: settings)
     }
 
@@ -123,17 +93,11 @@ final class DureStore {
     /// F8 의 저빈도 폴링 (D-13). 뷰 갱신을 유발할 값이 아니다.
     @ObservationIgnored private var gitPollTask: Task<Void, Never>?
 
-    var selectedWorkspace: Workspace? {
-        workspaces.first { $0.id == selectedWorkspaceID }
+    func workspace(_ id: String) -> Workspace? {
+        workspaces.first { $0.id == id }
     }
 
-    /// 현재 워크스페이스의 레포들. 터미널 페인은 이 순서대로 세로로 쌓인다 (ADR-13).
-    var visibleRepos: [Repo] {
-        guard let id = selectedWorkspaceID else { return [] }
-        return repos(in: id)
-    }
-
-    /// 한 워크스페이스의 레포들. 숨긴 층(D-27)도 보이는 층과 같은 순서로 그린다.
+    /// 한 워크스페이스의 레포들. 창마다 자기 워크스페이스 것만 그린다(D-52).
     func repos(in workspaceID: String) -> [Repo] {
         repos.filter { $0.workspaceId == workspaceID }
     }
@@ -143,42 +107,22 @@ final class DureStore {
         [.orchestrator(workspaceID: workspaceID)] + repos(in: workspaceID).map(PaneTarget.repo)
     }
 
-    var visiblePanes: [PaneTarget] {
-        guard let id = selectedWorkspaceID else { return [] }
-        return panes(in: id)
-    }
-
-    /// D-27 — 뷰 트리에 남길 워크스페이스 층.
-    var paneLayers: [PaneLayout.Layer] {
-        let started = Set(workspaces.map(\.id).filter { ws in
-            panes(in: ws).contains { startedPanes.contains($0.key) }
-        })
-        return PaneLayout.layers(workspaceIDs: workspaces.map(\.id),
-                                 selected: selectedWorkspaceID,
-                                 startedWorkspaceIDs: started)
-    }
-
     func load() {
         do {
-            let (ws, rs) = try AppDatabase.queue.read { db in
+            let (ws, rs) = try deps.db.read { db in
                 (try Workspace.order(Column("name")).fetchAll(db),
                  try Repo.order(Column("path")).fetchAll(db))
             }
             workspaces = ws
             repos = rs
-            ccSessions = try AppDatabase.queue.read {
+            ccSessions = try deps.db.read {
                 try CCSession.order(Column("started_at")).fetchAll($0)
             }
             // 지난 한도 값은 보이기만 한다 — 막힘 판정은 다음 실제 값(연결 직후 `read`)에서. 한 번만(load 는 여러 번 불린다).
-            // 따로 `try?` — 이 읽기가 실패해도 아래 워크스페이스 고르기를 건너뛰지 않게.
             if !codexLimitLoaded {
                 codexLimitLoaded = true
-                let rows = try? AppDatabase.queue.read { try RateLimitWindow.fetchAll($0) }
+                let rows = try? deps.db.read { try RateLimitWindow.fetchAll($0) }
                 codexLimit.limits = rows.flatMap { CodexRateLimits(windows: $0) }
-            }
-            if selectedWorkspaceID == nil {
-                selectedWorkspaceID = LastWorkspace.pick(saved: LastWorkspace.saved(in: settings),
-                                                         available: ws.map(\.id))
             }
         } catch {
             NSLog("[Dure] load 실패: \(error)")
@@ -188,12 +132,14 @@ final class DureStore {
     @discardableResult
     func addWorkspace(name: String, defaultAgentKind: AgentKind = .claude) -> Workspace? {
         do {
-            let w = try AppDatabase.queue.write {
+            let w = try deps.db.write {
                 try WorkspaceOps.create(name: name, defaultAgentKind: defaultAgentKind, in: $0)
             }
             load()
-            // didSet 의 openWorkspaceFolder 가 폴더와 context.md 를 만든다 (Task 5).
-            selectedWorkspaceID = w.id
+            // 어느 창이 보든 폴더와 지도는 있어야 한다 — 선택이 하던 일을 여기서 직접 한다.
+            do { try WorkspaceFolder.ensure(w.id, root: workspacesRoot) }
+            catch { NSLog("[Dure] 워크스페이스 폴더 준비 실패: \(error)") }
+            refreshWorkspaceDoc(for: w.id)
             return w
         } catch {
             NSLog("[Dure] addWorkspace 실패: \(error)")
@@ -203,7 +149,7 @@ final class DureStore {
 
     func renameWorkspace(_ workspaceID: String, to name: String) {
         do {
-            try AppDatabase.queue.write { try WorkspaceOps.rename(workspaceID, to: name, in: $0) }
+            try deps.db.write { try WorkspaceOps.rename(workspaceID, to: name, in: $0) }
             load()
             // workspace.md 제목이 워크스페이스 이름이다.
             refreshWorkspaceDoc(for: workspaceID)
@@ -215,19 +161,44 @@ final class DureStore {
     /// 지금 claude 가 살아 있는 페인이 속한 워크스페이스. 삭제를 막는 근거다 (D-26).
     /// 상태가 아직 nil 인 것(막 띄워 훅이 안 온 것)도 살아 있는 것으로 친다.
     var runningWorkspaceIDs: Set<String> {
-        Set(workspaces.map(\.id).filter { ws in
-            panes(in: ws).contains { startedPanes.contains($0.key) && state(for: $0) != .dead }
-        })
+        Set(workspaces.map(\.id).filter { runningPaneCount(in: $0) > 0 })
+    }
+
+    /// 상태가 dead 가 아닌 시작한 페인(조율자 포함). `runningWorkspaceIDs` 와 같은 판정이다.
+    func runningPaneCount(in workspaceID: String) -> Int {
+        panes(in: workspaceID).filter { startedPanes.contains($0.key) && state(for: $0) != .dead }.count
+    }
+
+    /// ⌘Q 확인용 — (실행 중 페인 수, 페인이 도는 워크스페이스 수).
+    func runningPaneSummary() -> (panes: Int, workspaces: Int) {
+        let counts = workspaces.map { runningPaneCount(in: $0.id) }
+        return (counts.reduce(0, +), counts.filter { $0 > 0 }.count)
+    }
+
+    /// 알림 배너를 누른 세션이 어느 워크스페이스 것인가 — agent 행에서. 모르는 세션이면 nil.
+    func workspaceID(forSession dureSession: String) -> String? {
+        try? deps.db.read { try Agent.fetchOne($0, key: dureSession)?.workspaceId }
+    }
+
+    /// 창을 닫기 직전에 동기로 부른다. 그 워크스페이스의 시작한 페인을 전부 끝낸다 — `markDead` 가
+    /// Codex 서버 · MCP 소켓 · 열린 배분 · `startedPanes` 를 정리한다. 다른 워크스페이스는 건드리지 않는다.
+    /// 두 번 불러도 무해하다(이미 시작 대기로 돌아가 있다). 뒤늦게 오는 터미널 `onExit` → `markDead` 도
+    /// 세션이 이미 바뀌어 아무것도 하지 않는다(`PaneReset.paneToReset` 이 nil).
+    func closeWorkspace(_ workspaceID: String) {
+        for target in panes(in: workspaceID) where startedPanes.contains(target.key) {
+            if let session = sessionIDs[target.key] { markDead(session) }
+            else { startedPanes.remove(target.key) }
+        }
     }
 
     func deletionImpact(of workspaceID: String) -> WorkspaceOps.Impact? {
-        try? AppDatabase.queue.read { try WorkspaceOps.impact(of: workspaceID, in: $0) }
+        try? deps.db.read { try WorkspaceOps.impact(of: workspaceID, in: $0) }
     }
 
     /// 확인창을 띄우기 **전에** 막을 이유가 있는지. nil 이면 지울 수 있다.
     func deletionRefusal(for workspaceID: String) -> WorkspaceOps.Refusal? {
         do {
-            try AppDatabase.queue.read {
+            try deps.db.read {
                 try WorkspaceOps.checkDeletable(workspaceID, runningWorkspaceIDs: runningWorkspaceIDs, in: $0)
             }
             return nil
@@ -241,27 +212,25 @@ final class DureStore {
 
     func deleteWorkspace(_ workspaceID: String) throws {
         let keys = panes(in: workspaceID).map(\.key)
-        try AppDatabase.queue.write {
+        try deps.db.write {
             try WorkspaceOps.delete(workspaceID, runningWorkspaceIDs: runningWorkspaceIDs, in: $0)
         }
         // DB 가 지워진 **뒤에만** 폴더를 옮긴다. 순서가 반대면 DB 실패 시 문서만 사라진다 (D-26).
-        do { try WorkspaceFolder.trash(workspaceID) }
+        do { try WorkspaceFolder.trash(workspaceID, root: workspacesRoot) }
         catch { NSLog("[Dure] 워크스페이스 폴더 휴지통 이동 실패: \(error)") }
-        // 이미 죽은 페인들의 흔적. 층(D-27)도 이것으로 정리된다.
+        // 이미 죽은 페인들의 흔적.
         for key in keys {
             startedPanes.remove(key)
             sessionIDs[key] = nil
             codexPanes.removeValue(forKey: key)?.stop()
         }
-        if selectedWorkspaceID == workspaceID { selectedWorkspaceID = nil }
-        // 선택이 비었으면 load 가 다시 고른다. 저장값이 지운 워크스페이스라 첫 번째가 된다 (#38).
         load()
     }
 
     func addRepo(path: String, to workspaceID: String) {
         let r = Repo(workspaceId: workspaceID, path: path, label: nil, model: nil, role: nil)
         do {
-            try AppDatabase.queue.write { try r.insert($0) }
+            try deps.db.write { try r.insert($0) }
             load()
             // git 을 읽기 전에도 레포 줄이 지도에 있어야 한다. git 이 끝나면 refreshGit 이 한 번 더 쓴다.
             refreshWorkspaceDoc(for: workspaceID)
@@ -276,7 +245,7 @@ final class DureStore {
         // 떠 있던 Codex 페인이면 서버를 끈다 — 뷰가 빠지며 TUI 는 닫히지만 서버는 두레 `Process` 라 남는다.
         codexPanes.removeValue(forKey: PaneTarget.repo(repo).key)?.stop()
         do {
-            _ = try AppDatabase.queue.write { try repo.delete($0) }
+            _ = try deps.db.write { try repo.delete($0) }
             load()
             // 지운 레포가 지도에 남으면 조율자가 없는 레포를 찾는다.
             refreshWorkspaceDoc(for: repo.workspaceId)
@@ -307,7 +276,7 @@ final class DureStore {
                           startedAt: Int(Date().timeIntervalSince1970),
                           endedAt: nil)
         do {
-            try AppDatabase.queue.write { try agent.insert($0) }
+            try deps.db.write { try agent.insert($0) }
             agents.append(agent)
         } catch { NSLog("[Dure] agent 등록 실패: \(error)") }
         return uuid
@@ -375,10 +344,10 @@ final class DureStore {
     /// 판정 로직은 `SessionBridge` 에 있다 (인메모리 DB 로 테스트하기 위해 분리).
     private func bridgeSession(_ event: HookEvent) {
         do {
-            let outcome = try AppDatabase.queue.write { try SessionBridge.apply(event, in: $0) }
+            let outcome = try deps.db.write { try SessionBridge.apply(event, in: $0) }
             switch outcome {
             case .recorded:
-                ccSessions = try AppDatabase.queue.read {
+                ccSessions = try deps.db.read {
                     try CCSession.order(Column("started_at")).fetchAll($0)
                 }
             case .unknownAgent:
@@ -414,7 +383,7 @@ final class DureStore {
         return repos.first { $0.id == repoId }?.displayName ?? "에이전트"
     }
 
-    /// 사이드바 워크스페이스 목록에 실을 숫자 (D-27). 조율자 페인도 센다.
+    /// 사이드바 워크스페이스 목록에 실을 숫자 (D-27 · D-52). 조율자 페인도 센다.
     func summary(for workspaceID: String) -> WorkspaceSummary.Counts {
         let states = panes(in: workspaceID)
             .filter { startedPanes.contains($0.key) }
@@ -487,7 +456,7 @@ final class DureStore {
         agent.state = next
         if endedNow { agent.endedAt = Int(Date().timeIntervalSince1970) }
         do {
-            try AppDatabase.queue.write { try agent.update($0) }
+            try deps.db.write { try agent.update($0) }
             if let i = agents.firstIndex(where: { $0.dureSession == dureSession }) {
                 agents[i] = agent
             }
@@ -499,11 +468,10 @@ final class DureStore {
     // MARK: - 대시보드 ③ 사용량 (이슈 #35)
 
     /// 이슈 #35 — 대시보드 ③ 사용량 · 툴 에러 상위. 메인 스레드에서 DB 를 잡지 않게 백그라운드에서 센다.
-    func usageSummary(period: UsageStats.Period) async -> UsageStats.Summary? {
-        guard let ws = selectedWorkspaceID else { return nil }
-        let paths = visibleRepos.map(\.path)
+    func usageSummary(workspaceID ws: String, period: UsageStats.Period) async -> UsageStats.Summary? {
+        let paths = repos(in: ws).map(\.path)
         let since = period.since(now: Int(Date().timeIntervalSince1970), timeZone: .current)
-        let db = AppDatabase.queue
+        let db = deps.db
         return await Task.detached(priority: .utility) {
             try? db.read { try UsageStats.compute(workspaceID: ws, repoPaths: paths, since: since, in: $0) }
         }.value
@@ -518,7 +486,7 @@ final class DureStore {
             ?? ccSessions
         guard !targets.isEmpty else { return }
         do {
-            try AppDatabase.queue.write { db in
+            try deps.db.write { db in
                 for session in targets { try TranscriptIngestor.ingest(session, in: db) }
             }
             refreshUsage()
@@ -529,7 +497,7 @@ final class DureStore {
 
     private func refreshUsage() {
         do {
-            let rows = try AppDatabase.queue.read { try TokenUsage.fetchAll($0) }
+            let rows = try deps.db.read { try TokenUsage.fetchAll($0) }
             var byCCSession: [String: [TokenUsage]] = [:]
             for row in rows { byCCSession[row.ccSessionId, default: []].append(row) }
 
@@ -572,33 +540,28 @@ final class DureStore {
         return dispatcher.queueCount(repoID: r.id)
     }
 
-    func dispatchHistory() -> [Dispatch] {
+    func dispatchHistory(workspaceID ws: String) -> [Dispatch] {
         _ = dispatchVersion
-        guard let ws = selectedWorkspaceID else { return [] }
         return dispatcher.history(workspaceID: ws)
     }
 
-    func relayHistory() -> [Relay] {
+    func relayHistory(workspaceID ws: String) -> [Relay] {
         _ = dispatchVersion
-        guard let ws = selectedWorkspaceID else { return [] }
         return dispatcher.relays(workspaceID: ws)
     }
 
-    func answerHistory() -> [Answer] {
+    func answerHistory(workspaceID ws: String) -> [Answer] {
         _ = dispatchVersion
-        guard let ws = selectedWorkspaceID else { return [] }
         return dispatcher.answers(workspaceID: ws)
     }
 
-    func cancelDispatch(_ id: String) {
-        guard let ws = selectedWorkspaceID else { return }
+    func cancelDispatch(_ id: String, workspaceID ws: String) {
         _ = try? dispatcher.cancel(.id(id), workspaceID: ws)
         dispatchVersion += 1
     }
 
     /// 이슈 #24 — 대시보드 ④ [완료로 닫기].
-    func closeDispatch(_ id: String) {
-        guard let ws = selectedWorkspaceID else { return }
+    func closeDispatch(_ id: String, workspaceID ws: String) {
         _ = try? dispatcher.closeByHuman(id, workspaceID: ws)
         dispatchVersion += 1
     }
@@ -606,13 +569,13 @@ final class DureStore {
     /// 페인의 MCP 소켓을 연다. 스폰보다 **먼저** — `nc` 가 기동하자마자 붙는다.
     private func openMCP(for target: PaneTarget, sessionID: String) throws {
         guard MCPSocketPath.ncExists() else { throw MCPSocketPath.Problem.ncMissing }
-        var path = MCPSocketPath.path(forSession: sessionID)
+        var path = MCPSocketPath.path(forSession: sessionID, root: deps.home)
         if mcpServers.values.contains(where: { $0.path == path }) {
             // 앞 8자가 겹치는 드문 경우 — 전체 UUID 로.
-            path = MCPSocketPath.dir().appendingPathComponent("\(sessionID.lowercased()).sock").path
+            path = MCPSocketPath.dir(root: deps.home).appendingPathComponent("\(sessionID.lowercased()).sock").path
         }
         try MCPSocketPath.check(path)
-        try FileManager.default.createDirectory(at: MCPSocketPath.dir(), withIntermediateDirectories: true,
+        try FileManager.default.createDirectory(at: MCPSocketPath.dir(root: deps.home), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let side: DureTools.Side = target.repo == nil ? .orchestrator : .repo
         let tools = DureTools.definitions(for: side)
@@ -639,7 +602,7 @@ final class DureStore {
             workspaceID: ws, repos: repos(in: ws), repoID: target.repo?.id,
             workspaceMarkdown: { [weak self] in
                 guard let self else { return "" }
-                return (try? String(contentsOf: WorkspaceFolder.mapURL(for: ws), encoding: .utf8)) ?? self.workspaceName(id: ws)
+                return (try? String(contentsOf: WorkspaceFolder.mapURL(for: ws, root: self.workspacesRoot), encoding: .utf8)) ?? self.workspaceName(id: ws)
             },
             // canStart 는 기본값(폴더가 있나)을 쓴다.
             paneState: { [weak self] id in
@@ -724,7 +687,7 @@ final class DureStore {
     /// 조율자를 띄우기 직전에 폴더·지시문·권한 설정을 쓴다. 레포가 추가·삭제됐을 수 있어 매번 쓴다.
     private func prepareOrchestrator(_ workspaceID: String) throws {
         guard let ws = workspaces.first(where: { $0.id == workspaceID }) else { return }
-        try WorkspaceFolder.ensure(workspaceID)
+        try WorkspaceFolder.ensure(workspaceID, root: workspacesRoot)
         let members = repos(in: workspaceID).filter(\.folderExists)
         // 조율자의 종류와 상관없이 두 판을 다 쓴다 — Claude 는 CLAUDE.md, Codex 는 AGENTS.md 를 읽는다.
         for kind in AgentKind.allCases {
@@ -732,9 +695,9 @@ final class DureStore {
                 workspaceName: ws.name,
                 sessionPrefix: SessionName.prefix(workspaceName: ws.name, workspaceID: ws.id),
                 repos: members.map { .init(name: $0.displayName, path: $0.path) },
-                kind: kind), kind: kind)
+                kind: kind), kind: kind, root: workspacesRoot)
         }
-        try SessionSettings.writeOrchestrator(workspaceID, repoPaths: LaunchPlan.repoPaths(members))
+        try SessionSettings.writeOrchestrator(workspaceID, repoPaths: LaunchPlan.repoPaths(members), root: deps.home)
     }
 
     private func workspaceName(id: String) -> String {
@@ -755,9 +718,15 @@ final class DureStore {
             return (r.path, .repoPane,
                     SessionName.repo(workspaceName: wsName, workspaceID: r.workspaceId, repoName: r.displayName))
         case .orchestrator(let ws):
-            return (WorkspaceFolder.url(for: ws).path, .orchestrator,
+            return (WorkspaceFolder.url(for: ws, root: workspacesRoot).path, .orchestrator,
                     SessionName.orchestrator(workspaceName: wsName, workspaceID: ws))
         }
+    }
+
+    private func codexPaths(forSession sessionID: String, paneKey: String, fullID: Bool = false) -> CodexPaneRuntime.Paths {
+        .paths(forSession: sessionID, paneKey: paneKey, fullID: fullID,
+               root: deps.home.appendingPathComponent("codex", isDirectory: true),
+               homeRoot: deps.home.appendingPathComponent("codex-home", isDirectory: true))
     }
 
     /// 페인 전용 `codex app-server` 를 띄운다. 서버가 먼저 끝나면 TUI 가 "Reconnecting…" 으로 남으므로
@@ -765,15 +734,15 @@ final class DureStore {
     private func startCodex(_ target: PaneTarget, sessionID: String) {
         let key = target.key
         codexPanes.removeValue(forKey: key)?.stop()
-        var paths = CodexPaneRuntime.Paths.paths(forSession: sessionID, paneKey: key)
+        var paths = codexPaths(forSession: sessionID, paneKey: key)
         if codexPanes.values.contains(where: { $0.paths.socket == paths.socket }) {
             // 앞 8자가 겹치는 드문 경우 — 전체 UUID 로(MCP 소켓과 같은 처리).
-            paths = .paths(forSession: sessionID, paneKey: key, fullID: true)
+            paths = codexPaths(forSession: sessionID, paneKey: key, fullID: true)
         }
         let facts = codexFacts(for: target)
-        let runtime = CodexPaneRuntime(sessionID: sessionID, cwd: facts.cwd, profile: facts.profile, paths: paths,
-                                       launcher: LiveCodexProcessLauncher(), threadName: facts.name,
-                                       mcpSocket: mcpSocketPath(for: target))
+        let runtime = deps.makeCodexRuntime(CodexRuntimeSpec(
+            sessionID: sessionID, cwd: facts.cwd, profile: facts.profile, paths: paths,
+            threadName: facts.name, mcpSocket: mcpSocketPath(for: target)))
         codexPanes[key] = runtime
         runtime.start(onThreadStarted: { [weak self, weak runtime] thread in
             NSLog("[Dure] Codex 페인 \(key) 스레드 \(thread)")
@@ -808,7 +777,7 @@ final class DureStore {
         let change = codexLimit.observe(l, replaces: replaces, now: nowSeconds())
         if let merged = codexLimit.limits {
             do {
-                try AppDatabase.queue.write { db in
+                try deps.db.write { db in
                     // 통째 값(`read`)에 없는 창은 이제 없는 창이다 — 표에 남기면 다음 기동 때 되살아난다.
                     for name in RateLimitWindow.absentWindows(l, replaces: replaces) {
                         _ = try RateLimitWindow.deleteOne(db, key: ["kind": RateLimitWindow.codexKind, "window": name])
@@ -930,7 +899,7 @@ final class DureStore {
         if agentKind(for: target) == .codex {
             let facts = codexFacts(for: target)
             let paths = codexPanes[target.key]?.paths
-                ?? CodexPaneRuntime.Paths.paths(forSession: sessionID, paneKey: target.key)
+                ?? codexPaths(forSession: sessionID, paneKey: target.key)
             let prompt: String?
             switch target {
             case .repo(let r): prompt = dispatcher.initialPrompt(forRepo: r.id)
@@ -951,15 +920,15 @@ final class DureStore {
         case .repo(let r):
             prompt = dispatcher.initialPrompt(forRepo: r.id)
             script = Spawn.script(cwd: r.path, sessionID: sessionID,
-                                  settingsPath: SessionSettings.repoPaneURL().path,
+                                  settingsPath: SessionSettings.repoPaneURL(root: deps.home).path,
                                   sessionName: SessionName.repo(workspaceName: wsName, workspaceID: r.workspaceId,
                                                                 repoName: r.displayName),
                                   initialPrompt: prompt,
                                   mcpSocket: mcpSocketPath(for: target))
         case .orchestrator(let ws):
             prompt = dispatcher.initialPrompt(forOrchestrator: ws)
-            script = Spawn.script(cwd: WorkspaceFolder.url(for: ws).path, sessionID: sessionID,
-                                  settingsPath: SessionSettings.orchestratorURL(ws).path,
+            script = Spawn.script(cwd: WorkspaceFolder.url(for: ws, root: workspacesRoot).path, sessionID: sessionID,
+                                  settingsPath: SessionSettings.orchestratorURL(ws, root: deps.home).path,
                                   sessionName: SessionName.orchestrator(workspaceName: wsName, workspaceID: ws),
                                   addDirs: LaunchPlan.repoPaths(repos(in: ws)),
                                   initialPrompt: prompt,
@@ -991,13 +960,13 @@ final class DureStore {
         collapsedPanes = PaneLayout.toggled(target.key, in: collapsedPanes)
     }
 
-    /// 보이는 워크스페이스의 레포 페인만 일괄로. 조율자는 그대로.
-    func toggleAllReposCollapsed() {
-        collapsedPanes = PaneLayout.toggledAllRepos(repoKeys: visibleRepoKeys, in: collapsedPanes)
+    /// 한 워크스페이스의 레포 페인만 일괄로. 조율자는 그대로.
+    func toggleAllReposCollapsed(workspaceID: String) {
+        collapsedPanes = PaneLayout.toggledAllRepos(repoKeys: repoKeys(in: workspaceID), in: collapsedPanes)
     }
 
-    var allVisibleReposCollapsed: Bool {
-        PaneLayout.allReposCollapsed(repoKeys: visibleRepoKeys, collapsed: collapsedPanes)
+    func allReposCollapsed(workspaceID: String) -> Bool {
+        PaneLayout.allReposCollapsed(repoKeys: repoKeys(in: workspaceID), collapsed: collapsedPanes)
     }
 
     /// 조율자까지 전부 접혔다 — 빈 공간에 안내를 띄운다.
@@ -1005,102 +974,32 @@ final class DureStore {
         PaneLayout.allCollapsed(keys: panes(in: workspaceID).map(\.key), collapsed: collapsedPanes)
     }
 
-    private var visibleRepoKeys: [String] {
-        visiblePanes.compactMap { $0.repo == nil ? nil : $0.key }
+    private func repoKeys(in workspaceID: String) -> [String] {
+        panes(in: workspaceID).compactMap { $0.repo == nil ? nil : $0.key }
     }
 
-    /// 지금 보이는 워크스페이스의 페인(조율자 포함)을 한 번에 띄운다 (`전체 시작`, ⌘↩).
-    func startAll() {
-        for target in visiblePanes { start(target) }
+    /// 한 워크스페이스의 페인(조율자 포함)을 한 번에 띄운다 (`전체 시작`, ⌘↩).
+    func startAll(workspaceID: String) {
+        for target in panes(in: workspaceID) { start(target) }
     }
 
     /// 아직 안 뜬 페인이 하나라도 있는가. 버튼을 잠그는 데 쓴다.
-    var hasUnstartedPanes: Bool {
+    func hasUnstartedPanes(workspaceID: String) -> Bool {
         // 띄울 수 없는 페인(폴더 없는 레포)은 셈에서 뺀다. 안 그러면 그것 하나 때문에 `전체 시작` 이 영영 켜져 있다.
-        visiblePanes.contains { !startedPanes.contains($0.key) && canStart($0) }
+        panes(in: workspaceID).contains { !startedPanes.contains($0.key) && canStart($0) }
     }
 
     // MARK: - 워크스페이스 문서 (조율자 단계 1)
 
-    /// 폴더를 만들고 `context.md` 를 읽어온다. 워크스페이스를 열 때 한 번.
-    func openWorkspaceFolder() {
-        guard let id = selectedWorkspaceID else { return }
-        do { try WorkspaceFolder.ensure(id) }
+    /// 폴더를 만들고 지도(`workspace.md`)를 새로 쓴다. 워크스페이스를 열 때 한 번.
+    /// `context.md` 편집은 창 상태(`WorkspaceWindowModel`)의 몫이다.
+    func openWorkspaceFolder(_ id: String) {
+        do { try WorkspaceFolder.ensure(id, root: workspacesRoot) }
         catch { NSLog("[Dure] 워크스페이스 폴더 준비 실패: \(error)") }
-        // ensure 가 실패해도 읽는다. 안 읽으면 편집창에 **이전 워크스페이스의 글**이 남는다.
-        loadContext(id)
         refreshWorkspaceDoc(for: id)
     }
 
-    /// 디스크에서 다시 읽는다. **편집 중인 글은 버려진다** — 사람이 [다시 불러오기] 를
-    /// 눌렀을 때와 편집이 없을 때만 부른다.
-    func reloadContext() {
-        guard let id = selectedWorkspaceID else { return }
-        loadContext(id)
-    }
-
-    /// 대시보드를 열 때 부른다. 편집이 없으면 앱 밖에서 고친 글을 가져온다 (F2).
-    func refreshContextIfUnedited() {
-        guard !contextIsDirty else { return }
-        reloadContext()
-    }
-
-    private func loadContext(_ id: String) {
-        let read = WorkspaceFolder.readContext(id)
-        contextBase = read
-        switch read {
-        case .text(let text):
-            contextText = text
-            contextProblem = nil
-        case .missing:
-            contextText = ""
-            contextProblem = nil
-        case .unreadable:
-            // 빈 편집창을 보여주되 저장은 막는다. 빈 글로 덮어쓰면 문서가 사라진다 (F6).
-            contextText = ""
-            contextProblem = .unreadable
-        }
-        contextAsLoaded = contextText
-        contextLoadedFor = id
-    }
-
-    /// 저장했으면 true. 충돌이거나 못 읽은 파일이면 **쓰지 않고** false (F2 · F6).
-    @discardableResult
-    func saveContext() -> Bool {
-        guard let id = selectedWorkspaceID, contextLoadedFor == id,
-              contextProblem == nil else { return false }
-        do {
-            try WorkspaceFolder.writeContext(id, contextText, expecting: contextBase)
-            contextBase = .text(contextText)
-            contextAsLoaded = contextText
-            return true
-        } catch WorkspaceFolder.ContextConflict.changedOutside {
-            contextProblem = .changedOutside
-            return false
-        } catch {
-            NSLog("[Dure] context.md 저장 실패: \(error)")
-            return false
-        }
-    }
-
-    /// 워크스페이스를 바꾸거나 앱을 끄기 직전에 부른다 (F3).
-    ///
-    /// 저장할 수 없으면(충돌·읽기 실패) 편집 버퍼를 `context.md` 옆 파일로 남긴다.
-    /// 이 뒤에 버퍼가 사라지므로, 원본도 버퍼도 잃지 않는 유일한 길이다.
-    func saveContextBeforeLeaving() {
-        guard let id = selectedWorkspaceID, contextLoadedFor == id, contextIsDirty,
-              FileManager.default.fileExists(atPath: WorkspaceFolder.url(for: id).path)
-        else { return }
-        if saveContext() { return }
-        do {
-            let copy = try WorkspaceFolder.writeUnsavedCopy(id, contextText)
-            NSLog("[Dure] context.md 에 저장하지 못해 편집 내용을 따로 남겼다: \(copy.path)")
-        } catch {
-            NSLog("[Dure] 저장 못 한 context.md 편집 내용 보존 실패: \(error)")
-        }
-    }
-
-    /// `workspace.md` 를 다시 쓴다. **선택 여부와 상관없이** — 조율자는 숨겨진 워크스페이스에서도 돈다 (D-27, #16).
+    /// `workspace.md` 를 다시 쓴다. **창이 앞에 있는지와 상관없이** — 조율자는 가려진 창에서도 돈다 (D-52, #16).
     ///
     /// **git 이 갱신될 때마다 함께 부른다.** 조율자가 읽는 지도가 낡으면
     /// "백엔드에 뭐가 바뀌었나" 를 틀리게 답한다.
@@ -1132,7 +1031,7 @@ final class DureStore {
             orchestrator: .init(sessionName: SessionName.orchestrator(workspaceName: workspace.name,
                                                                       workspaceID: workspace.id),
                                 openedWith: hasStarted(orch) ? agentKind(for: orch) : nil))
-        do { try WorkspaceFolder.writeMap(workspace.id, md) }
+        do { try WorkspaceFolder.writeMap(workspace.id, md, root: workspacesRoot) }
         catch { NSLog("[Dure] workspace.md 쓰기 실패: \(error)") }
     }
 
@@ -1140,10 +1039,10 @@ final class DureStore {
         for w in workspaces { refreshWorkspaceDoc(for: w.id) }
     }
 
-    /// 앱 시작 때. 숨겨진 워크스페이스의 조율자도 낡지 않은 지도를 읽어야 한다.
+    /// 앱 시작 때. 창이 뒤에 있는 워크스페이스의 조율자도 낡지 않은 지도를 읽어야 한다.
     func prepareAllWorkspaceFolders() {
         for w in workspaces {
-            do { try WorkspaceFolder.ensure(w.id) }
+            do { try WorkspaceFolder.ensure(w.id, root: workspacesRoot) }
             catch { NSLog("[Dure] 워크스페이스 폴더 준비 실패(\(w.name)): \(error)") }
         }
         refreshAllWorkspaceDocs()
@@ -1167,7 +1066,7 @@ final class DureStore {
         }
     }
 
-    /// 모든 레포 — 숨겨진 워크스페이스의 조율자도 최신 지도를 읽는다 (#16).
+    /// 모든 레포 — 창이 뒤에 있는 워크스페이스의 조율자도 최신 지도를 읽는다 (#16).
     func refreshAllGit() {
         for repo in repos { refreshGit(for: repo) }
     }
@@ -1193,18 +1092,18 @@ final class DureStore {
         var r = repo
         r.role = (role?.isEmpty ?? true) ? nil : role
         do {
-            try AppDatabase.queue.write { try r.update($0) }
+            try deps.db.write { try r.update($0) }
             load()
             refreshWorkspaceDoc(for: repo.workspaceId)
         } catch { NSLog("[Dure] setRole 실패: \(error)") }
     }
 
     /// 워크스페이스 기본 CLI. **새로 시작하는 페인**이 이 값으로 뜬다(`start(_:)`). 이미 떠 있는 페인은 그대로.
-    func setDefaultAgentKind(_ kind: AgentKind) {
-        guard var w = selectedWorkspace else { return }
+    func setDefaultAgentKind(_ kind: AgentKind, workspaceID: String) {
+        guard var w = workspace(workspaceID) else { return }
         w.defaultAgentKind = kind.rawValue
         do {
-            try AppDatabase.queue.write { try w.update($0) }
+            try deps.db.write { try w.update($0) }
             load()
         } catch { NSLog("[Dure] setDefaultAgentKind 실패: \(error)") }
     }
@@ -1226,5 +1125,42 @@ enum LaunchPlan {
         let names = kind == .codex ? ["AGENTS.md", "CLAUDE.md"] : ["CLAUDE.md"]
         return names.map { base.appendingPathComponent($0).path }
             .first { FileManager.default.fileExists(atPath: $0) }
+    }
+}
+
+/// `startCodex` 가 런타임 생성에 넘기는 값(스토어가 아는 것만).
+struct CodexRuntimeSpec {
+    let sessionID: String
+    let cwd: String
+    let profile: CodexProfile
+    let paths: CodexPaneRuntime.Paths
+    let threadName: String?
+    let mcpSocket: String?
+}
+
+extension DureStore {
+    /// 스토어가 바깥 세계(DB · `~/.dure` · 페인 출구 · Codex 프로세스)를 만나는 곳. 테스트는 가짜를 꽂는다.
+    struct Deps {
+        var db: DatabaseQueue
+        /// `~/.dure` 자리. 워크스페이스 폴더(`home/workspaces`) · MCP 소켓 · 세션 설정 · Codex 페인 경로의 root.
+        var home: URL
+        /// 스토어를 받아 `onCodexDelivered` 를 잇는다.
+        var messaging: (DureStore) -> PaneMessaging
+        /// Codex 페인 런타임을 만든다. 기본값들이 실제 `~/.codex` · `codex --version` · 실제 소켓을 쓰므로 런처만이 아니라 통째로 받는다.
+        var makeCodexRuntime: (CodexRuntimeSpec) -> CodexPaneRuntime
+
+        static var live: Deps {
+            Deps(db: AppDatabase.queue,
+                 home: HookBridge.home,
+                 messaging: { store in
+                     LivePaneMessaging(codexToolchain: store.codexToolchain,
+                                       onCodexDelivered: { [unowned store] in store.codexDelivered(socket: $0, thread: $1) })
+                 },
+                 makeCodexRuntime: { spec in
+                     CodexPaneRuntime(sessionID: spec.sessionID, cwd: spec.cwd, profile: spec.profile, paths: spec.paths,
+                                      launcher: LiveCodexProcessLauncher(), threadName: spec.threadName,
+                                      mcpSocket: spec.mcpSocket)
+                 })
+        }
     }
 }
