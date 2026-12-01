@@ -24,16 +24,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store = DureStore()
         windows = WorkspaceWindows(store: store, observer: observer, settings: UserDefaults.standard)
         super.init()
-        // 기동 때 감시자 · 작업 흐름 창이 저절로 뜨지 않게 한다 — 그 둘은 메뉴(⌘⇧O)로만 연다.
-        // 워크스페이스 창은 `OpenWorkspaces` 가 직접 되살리므로 macOS 창 복원은 필요 없다. 켜 두면 지난번에 열려 있던
-        // SwiftUI 장면 창(감시자)이 다시 뜬다. 등록 기본값이라 사람이 시스템 설정을 따로 바꾼 경우(전역 값)는 그것이 이긴다.
-        // 복원은 기동 시작 전에 판단하므로 대리자가 만들어지는 여기서 건다.
-        UserDefaults.standard.register(defaults: ["NSQuitAlwaysKeepsWindows": false])
+        // 이슈 #69 — macOS 창 복원을 쓰지 않는다. 워크스페이스 창은 `OpenWorkspaces` 가 직접 되살리고, 감시자 · 작업 흐름 창은
+        // 메뉴(⌘⇧O)로만 연다. 복원을 두면 지난번에 열려 있던 SwiftUI 장면 창(감시자)이 기동 때 다시 뜬다 —
+        // 실측: `willFinishLaunching` 뒤 · `didFinishLaunching` 전에 복원이 감시자 창을 만들고 다음 차례에 띄웠다.
+        // `NSQuitAlwaysKeepsWindows` false 로는 못 막는다(그 값이 false 여도 앞선 실행이 정상 종료되지 않으면 — Xcode 재실행 · 강제 종료 · 크래시 — 복원이 돈다).
+        // `ApplePersistenceIgnoreState` 는 Xcode "상태 복원 없이 실행" 과 같은 값으로, 기동 때 저장된 창 상태를 읽지 않는다.
+        // 복원은 `willFinishLaunching` 뒤에 판단하므로 대리자가 만들어지는 여기서 등록하면 된다. 등록 기본값이라 실행 인자로 덮을 수 있다.
+        UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
         // 알림 클릭으로 앱이 켜질 때 대리자가 먼저 부를 수 있어 기동 전에 걸어 둔다(`launched` 로 미룬다).
         Notifier.onOpenSession = { [weak self] session in self?.openWorkspace(forSession: session) }
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        startUp()
+    }
+
+    /// 앱 수준 기동. **`willFinishLaunching` 에서 부른다**(이슈 #69) — 기동 때 macOS 의 "앱 열기" 이벤트는 `didFinishLaunching`
+    /// 전에 처리되고, 그때 창이 하나도 없으면 SwiftUI 가 첫 장면(감시자)을 띄운다(실측 호출 경로: `_doOpenUntitled` →
+    /// SwiftUI `applicationOpenUntitledFile` → `showInitial`). 그 전에 워크스페이스 창을 되살려 둔다.
+    private func startUp() {
         guard !launched else { return }
         launched = true
         store.load()
@@ -89,10 +98,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         store.shells.refresh()
     }
-
-    /// 창이 없을 때 SwiftUI 가 첫 장면(감시자)을 "새 창" 으로 띄우지 않게 한다. 창이 없을 때의 처리는
-    /// 기동(`restoreAtLaunch`)과 Dock(`applicationShouldHandleReopen`)이 워크스페이스 창으로 한다.
-    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
 
     /// 마지막 창을 닫아도 앱은 남는다(스펙 9절 — 감시자 수집 · 머지 감시가 계속 돈다).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
