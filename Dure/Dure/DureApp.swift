@@ -19,7 +19,8 @@ struct TestHostApp: App {
 
 struct DureApp: App {
     /// 이슈 #67 · D-52 — 스토어 · 감시자 · 수집기 · 워크스페이스 창은 앱 대리자가 하나씩 쥔다.
-    /// 워크스페이스 창은 AppKit `NSWindow` 라 장면이 아니다. 장면은 감시자 · 작업 흐름 둘뿐이고, 기동 때 저절로 뜨는 창은 없다(스파이크).
+    /// 워크스페이스 창은 AppKit `NSWindow` 라 장면이 아니다. 장면은 감시자 · 작업 흐름 둘뿐이라 감시자가 첫 장면이다.
+    /// 기동 때 창이 하나도 없으면 SwiftUI 가 첫 장면을 띄우므로, 대리자가 `willFinishLaunching` 에서 워크스페이스 창을 먼저 연다(#69).
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     /// 앱 본체가 시작됐나(테스트가 "테스트 호스트에서는 안 뜬다" 를 확인한다).
